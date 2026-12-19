@@ -1,0 +1,151 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxCommandLineBuilder.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxCommandLineBuilder.java
+index 02a2fb4..4b530a6 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxCommandLineBuilder.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxCommandLineBuilder.java
+@@ -53,6 +53,7 @@ public class LinuxSandboxCommandLineBuilder {
+   private boolean useFakeRoot = false;
+   private boolean useFakeUsername = false;
+   private boolean enablePseudoterminal = false;
++  private boolean emptySys = false;
+   private String sandboxDebugPath = null;
+   private boolean sigintSendsSigterm = false;
+   private Set<java.nio.file.Path> cgroupsDirs = ImmutableSet.of();
+@@ -220,6 +221,12 @@ public class LinuxSandboxCommandLineBuilder {
+     return this;
+   }
+ 
++  @CanIgnoreReturnValue
++  public LinuxSandboxCommandLineBuilder setEmptySys(boolean emptySys) {
++    this.emptySys = emptySys;
++    return this;
++  }
++
+   /** Incorporates settings from a spawn's execution info. */
+   @CanIgnoreReturnValue
+   public LinuxSandboxCommandLineBuilder addExecutionInfo(Map<String, String> executionInfo) {
+@@ -290,6 +297,9 @@ public class LinuxSandboxCommandLineBuilder {
+     if (enablePseudoterminal) {
+       commandLineBuilder.add("-P");
+     }
++    if (emptySys) {
++      commandLineBuilder.add("-y");
++    }
+     if (sandboxDebugPath != null) {
+       commandLineBuilder.add("-D", sandboxDebugPath);
+     }
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+index 91c6a8b..f6368e1 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+@@ -331,6 +331,8 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+                 prepareAndGetBindMounts(spawn, sandboxExecRoot, sandboxTmp, pathsUnderTmpToMount))
+             .setUseFakeHostname(getSandboxOptions().getSandboxFakeHostname())
+             .setEnablePseudoterminal(getSandboxOptions().getSandboxExplicitPseudoterminal())
++            .setEmptySys(
++                sandboxOptions.getUseHermetic() && sandboxOptions.getHermeticSandboxEmptySys())
+             .setCreateNetworkNamespace(createNetworkNamespace ? getNetworkNamespace() : NO_NETNS)
+             .setKillDelay(timeoutKillDelay);
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
+index 14ee568..0e56517 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/SandboxOptions.java
+@@ -350,6 +350,16 @@ public abstract class SandboxOptions extends OptionsBase {
+               + "On Linux, the build fails if linux-sandbox is not supported on the machine.")
+   public abstract boolean getUseHermetic();
+ 
++  @Option(
++      name = "experimental_hermetic_sandbox_empty_sys",
++      defaultValue = "false",
++      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
++      effectTags = {OptionEffectTag.EXECUTION},
++      help =
++          "In hermetic Linux sandbox mode, mount an empty read-only tmpfs on /sys instead of "
++              + "exposing host sysfs.")
++  public abstract boolean getHermeticSandboxEmptySys();
++
+   @Option(
+       name = "experimental_sandbox_memory_limit_mb",
+       defaultValue = "0",
+diff --git a/src/main/tools/linux-sandbox-options.cc b/src/main/tools/linux-sandbox-options.cc
+index f3c2807..1f04ce4 100644
+--- a/src/main/tools/linux-sandbox-options.cc
++++ b/src/main/tools/linux-sandbox-options.cc
+@@ -77,6 +77,8 @@ static void Usage(char *program_name, const char *fmt, ...) {
+           "  -R  if set, make the uid/gid be root\n"
+           "  -U  if set, make the uid/gid be nobody\n"
+           "  -P  if set, make the gid be tty and make /dev/pts writable\n"
++          "  -y  if set, mount an empty read-only tmpfs on /sys in hermetic "
++          "mode\n"
+           "  -D <debug-file> if set, debug info will be printed to this file\n"
+           "  -p  if set, the process is persistent and ignores parent thread "
+           "death signals\n"
+@@ -104,7 +106,7 @@ static void ParseCommandLine(unique_ptr<vector<char *>> args) {
+   int c;
+   bool source_specified = false;
+   while ((c = getopt(args->size(), args->data(),
+-                     ":W:T:t:il:L:w:e:M:m:S:h:pC:HnNRUPD:")) != -1) {
++                     ":W:T:t:il:L:w:e:M:m:S:h:pC:HnNRUPyD:")) != -1) {
+     if (c != 'M' && c != 'm') source_specified = false;
+     switch (c) {
+       case 'W':
+@@ -241,6 +243,9 @@ static void ParseCommandLine(unique_ptr<vector<char *>> args) {
+       case 'P':
+         opt.enable_pty = true;
+         break;
++      case 'y':
++        opt.empty_sys = true;
++        break;
+       case 'D':
+         if (opt.debug_path.empty()) {
+           ValidateIsAbsolutePath(optarg, args->front(), static_cast<char>(c));
+diff --git a/src/main/tools/linux-sandbox-options.h b/src/main/tools/linux-sandbox-options.h
+index 3880da1..13bd691 100644
+--- a/src/main/tools/linux-sandbox-options.h
++++ b/src/main/tools/linux-sandbox-options.h
+@@ -60,6 +60,8 @@ struct Options {
+   // Enable writing to /dev/pts and map the user's gid to tty to enable
+   // pseudoterminals (-P)
+   bool enable_pty;
++  // Mount an empty read-only tmpfs on /sys in hermetic mode (-y)
++  bool empty_sys;
+   // Print debugging messages (-D)
+   std::string debug_path;
+   // Improved hermetic build using whitelisting strategy (-h)
+diff --git a/src/main/tools/linux-sandbox-pid1.cc b/src/main/tools/linux-sandbox-pid1.cc
+index 0f4aca3..a66a988 100644
+--- a/src/main/tools/linux-sandbox-pid1.cc
++++ b/src/main/tools/linux-sandbox-pid1.cc
+@@ -582,7 +582,13 @@ static void MountProcAndSys() {
+       DIE("CreateTarget sys");
+     }
+ 
+-    if (opt.create_netns != NO_NETNS) {
++    if (opt.empty_sys) {
++      if (mount("tmpfs", "sys", "tmpfs",
++                MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_RDONLY,
++                "size=4k,mode=0555") < 0) {
++        DIE("mount empty tmpfs on sys");
++      }
++    } else if (opt.create_netns != NO_NETNS) {
+       if (mount("none", "sys", "sysfs",
+                 MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_RDONLY, nullptr) < 0) {
+         DIE("mount sys");
+@@ -816,6 +822,17 @@ static void MountDev() {
+     }
+   }
+ 
++  if (opt.enable_pty) {
++    if (CreateTarget("dev/pts", true) < 0) {
++      DIE("CreateTarget dev/pts");
++    }
++    if (mount("devpts", "dev/pts", "devpts", MS_NOSUID | MS_NOEXEC,
++              "newinstance,ptmxmode=0666") < 0) {
++      DIE("mount devpts on dev/pts");
++    }
++    SymlinkFile("pts/ptmx", "dev/ptmx");
++  }
++
+   SymlinkFile("/proc/self/fd", "dev/fd");
+   SymlinkFile("/proc/self/fd/0", "dev/stdin");
+   SymlinkFile("/proc/self/fd/1", "dev/stdout");

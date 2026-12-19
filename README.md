@@ -7,17 +7,23 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
 
 - `patches/0001-runfiles-union.patch` — Adds `--experimental_runfiles_union`, which projects
   `root_symlinks` under `_union_layers/<id>/<path>` into a merged `_union/<path>` tree during
-  `RunfilesArtifactValue` construction. Enforces hard build-time errors on duplicate paths,
-  shadowed layer entries, and file/directory/symlink prefix conflicts; preserves declared symlinks;
-  and feeds the same execution mapping to both local hermetic sandboxes (`HardlinkedSandboxedSpawn`)
-  and remote execution (`MerkleTreeComputer`).
+  `RunfilesArtifactValue` construction and `bazel run` runfiles materialization. Enforces hard
+  errors on duplicate paths, shadowed layer entries, and file/directory/symlink prefix conflicts;
+  preserves declared symlinks and empty directories; and feeds the same execution mapping to local
+  hermetic sandboxes (`HardlinkedSandboxedSpawn`), `bazel run` (`RunfilesTreeUpdater`), and remote
+  execution (`MerkleTreeComputer`).
 - `patches/0002-platform-hermetic-root.patch` — Lets an execution `platform()` drive local hermetic
   sandbox mounts and verify the on-disk root digest via `exec_properties`
   (`sandbox.hermetic_root_repo`, `sandbox.hermetic_root_digest` or `container-image`'s
   `@sha256:<digest>`, optional `sandbox.hermetic_root_digest_file` and `sandbox.hermetic_mounts`).
-  `PlatformUtils` strips `sandbox.*` keys from the REAPI `Platform` proto while `PlatformInfo`
-  keeps them in local action keys, binding the mounted filesystem to every action key including
-  actions with explicit environments.
+  `ToolchainResolutionFunction` auto-fetches `sandbox.hermetic_root_repo` through Skyframe for the
+  selected execution platform so no bootstrap fetch is needed; `PlatformUtils` strips `sandbox.*` keys from the REAPI `Platform` proto while
+  `PlatformInfo` keeps them in local action keys, binding the mounted filesystem to every action
+  key including actions with explicit environments.
+- `patches/0003-hermetic-sandbox-hardening.patch` — Hardens `linux-sandbox` in hermetic mode:
+  mounts a private `devpts` (`/dev/pts` + `/dev/ptmx -> pts/ptmx`) when
+  `--sandbox_explicit_pseudoterminal` is enabled, and adds `--experimental_hermetic_sandbox_empty_sys`
+  to mount an empty read-only `tmpfs` at `/sys` instead of exposing host `sysfs`.
 
 ## Building locally
 
@@ -40,12 +46,15 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
 `./tests/test.sh` exercises a built binary in a standalone workspace:
 
 - Ordinary runfiles behavior with `--experimental_runfiles_union` disabled
-- Merged tree artifacts, empty directories, regular files, and declared symlinks under the
-  hermetic Linux sandbox
-- Build-time failure on tree, file, symlink-prefix, and shadowed-layer conflicts
-- Platform-driven hermetic root mounts (no CLI `/usr`/`/etc` mount flags), digest mismatch
-  rejection, explicit-environment action cache invalidation when the platform digest changes, and
-  `container-image` `@sha256:` digest extraction
+- Merged tree artifacts, empty directories, regular files, and declared symlinks under both
+  `bazel test` (hermetic Linux sandbox) and `bazel run` (`--build_runfile_links` and
+  `--nobuild_runfile_links`)
+- Build-time and `bazel run` failure on tree, file, symlink-prefix, and shadowed-layer conflicts
+- Platform-driven hermetic root mounts (auto-fetched via Skyframe with no CLI `/usr`/`/etc` mount
+  flags or manual `bazel fetch`), digest mismatch rejection, explicit-environment action cache
+  invalidation when the platform digest changes, and `container-image` `@sha256:` digest extraction
+- Hermetic `--experimental_hermetic_sandbox_empty_sys` (empty read-only `/sys`) and
+  `--sandbox_explicit_pseudoterminal` (working private `devpts` / `pty.openpty()`)
 - Remote execution against a pinned local NativeLink worker inside a private network namespace
   using a platform with `sandbox.*` properties (verifying `PlatformUtils` strips them from REAPI),
   confirming remote execution of producers and test from the JSON execution log

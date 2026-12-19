@@ -18,6 +18,8 @@ if [[ -d /usr/lib64 ]]; then sandbox+=(--sandbox_add_mount_pair=/usr/lib64:/lib6
 
 "${bazel[@]}" test "${sandbox[@]}" --test_output=errors //:ordinary
 "${bazel[@]}" test "${sandbox[@]}" --test_output=errors --experimental_runfiles_union //:merged
+"${bazel[@]}" run "${sandbox[@]}" --experimental_runfiles_union --build_runfile_links //:merged_bin
+"${bazel[@]}" run "${sandbox[@]}" --experimental_runfiles_union --nobuild_runfile_links //:merged_bin
 if "${bazel[@]}" build "${sandbox[@]}" --experimental_runfiles_union --keep_going \
     //:conflict //:prefix //:duplicate //:shadowed > "$work/conflicts" 2>&1; then
     echo "Expected the invalid runfiles layouts to fail during build" >&2
@@ -30,9 +32,15 @@ expect_failure conflict 'Duplicate union path'
 expect_failure prefix 'Union prefix conflict'
 expect_failure duplicate 'Duplicate union path'
 expect_failure shadowed 'Duplicate union layer entry|Obscured union input'
+if "${bazel[@]}" run "${sandbox[@]}" --experimental_runfiles_union --nobuild_runfile_links \
+    //:conflict_bin > "$work/run_conflict" 2>&1; then
+    echo "Expected bazel run on conflicting union to fail" >&2
+    exit 1
+fi
+grep -F 'Duplicate union path' "$work/run_conflict" || { cat "$work/run_conflict"; exit 1; }
 
-# Verify platform-driven hermetic root mounts, digest verification, and action-key invalidation.
-"${bazel[@]}" fetch "${common[@]}" @fake_root_a//:root.digest @fake_root_b//:root.digest
+# Verify platform-driven hermetic root mounts (auto-fetched by ToolchainResolutionFunction with no
+# manual fetch), digest verification, and explicit-environment action-key invalidation.
 plat_sandbox=("${common[@]}" --experimental_use_hermetic_linux_sandbox --spawn_strategy=linux-sandbox
               --sandbox_add_mount_pair=/tmp --sandbox_tmpfs_path=/tmp)
 "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root //:read_marker
@@ -51,6 +59,10 @@ sed -i '/name = "exec_root"/,/^)/ {
 # Only the last platform (exec_root) changed; rebuild without clean to verify explicit-env invalidation.
 "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root //:read_marker
 test "$(cat bazel-bin/read_marker.out)" = "root-B"
+
+# Verify hermetic /sys empty tmpfs and private /dev/pts pseudoterminals.
+"${bazel[@]}" test "${sandbox[@]}" --experimental_hermetic_sandbox_empty_sys \
+    --sandbox_explicit_pseudoterminal --test_output=errors //:hardening
 
 # Use the upstream self-test cluster with private loopback and no external executor.
 case $(uname -m) in

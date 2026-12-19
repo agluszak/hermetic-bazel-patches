@@ -256,3 +256,67 @@ index f43e024..91c6a8b 100644
    @Override
    public void verifyPostCondition(
        Spawn originalSpawn, SandboxedSpawn sandbox, SpawnExecutionContext context)
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/BUILD b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/BUILD
+index 1be9c5c..faf19d6 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/BUILD
+@@ -363,8 +363,10 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/analysis/platform",
+         "//src/main/java/com/google/devtools/build/lib/cmdline",
+         "//src/main/java/com/google/devtools/build/lib/events",
++        "//src/main/java/com/google/devtools/build/lib/rules:repository/repository_directory_value",
+         "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+         "//src/main/java/com/google/devtools/build/lib/skyframe/config",
++        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+         "//src/main/protobuf:failure_details_java_proto",
+         "//third_party/java/error_prone:annotations",
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
+index b619372..0263afa 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
+@@ -29,6 +29,8 @@ import com.google.devtools.build.lib.analysis.config.ToolchainTypeRequirement;
+ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
+ import com.google.devtools.build.lib.analysis.platform.ToolchainTypeInfo;
+ import com.google.devtools.build.lib.cmdline.Label;
++import com.google.devtools.build.lib.cmdline.RepositoryName;
++import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
+ import com.google.devtools.build.lib.server.FailureDetails.Toolchain.Code;
+ import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
+ import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+@@ -37,6 +39,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.RegisteredToolchainsFun
+ import com.google.devtools.build.lib.skyframe.toolchains.SingleToolchainResolutionFunction.InvalidConfigurationDuringToolchainResolutionException;
+ import com.google.devtools.build.lib.skyframe.toolchains.SingleToolchainResolutionValue.SingleToolchainResolutionKey;
+ import com.google.devtools.build.lib.skyframe.toolchains.ToolchainTypeLookupUtil.InvalidToolchainTypeException;
++import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.skyframe.SkyFunction;
+ import com.google.devtools.build.skyframe.SkyFunctionException;
+ import com.google.devtools.build.skyframe.SkyKey;
+@@ -304,8 +307,26 @@ public class ToolchainResolutionFunction implements SkyFunction {
+       throw new ValueMissingException();
+     }
+ 
++    PlatformInfo executionPlatform = platforms.get(selectedExecutionPlatformKey.get());
++    if (executionPlatform != null) {
++      String rootRepo = executionPlatform.execProperties().get("sandbox.hermetic_root_repo");
++      if (rootRepo != null && !rootRepo.isEmpty()) {
++        PathFragment repoFrag = PathFragment.create(rootRepo);
++        if (!repoFrag.isAbsolute()
++            && !repoFrag.containsUplevelReferences()
++            && repoFrag.segmentCount() == 1
++            && !rootRepo.equals(".")) {
++          if (environment.getValue(
++                  RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(rootRepo)))
++              == null) {
++            throw new ValueMissingException();
++          }
++        }
++      }
++    }
++
+     builder.setToolchainTypes(toolchainTypeRequirements);
+-    builder.setExecutionPlatform(platforms.get(selectedExecutionPlatformKey.get()));
++    builder.setExecutionPlatform(executionPlatform);
+     builder.setTargetPlatform(platforms.get(platformKeys.targetPlatformKey()));
+ 
+     Map<ToolchainTypeInfo, Label> toolchains =

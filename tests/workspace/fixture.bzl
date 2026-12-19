@@ -47,18 +47,25 @@ test -f "$TEST_SRCDIR/_union_layers/one/usr/share/one"
 test ! -e "$TEST_SRCDIR/_union"
 """
     else:
-        checks = """
-u="$TEST_SRCDIR/_union/usr"
-test ! -e "$TEST_SRCDIR/_union_layers"
+        file_check = """
 test ! -L "$u/share/one"
 test ! -L "$u/share/data"
+""" if ctx.attr.is_test_rule else """
+test -f "$u/share/one"
+test -f "$u/share/data"
+"""
+        checks = """
+rf="${{TEST_SRCDIR:-${{RUNFILES_DIR:-$0.runfiles}}}}"
+u="$rf/_union/usr"
+test ! -e "$rf/_union_layers"
+{file_check}
 test "$(readlink "$u/alias")" = share
 test "$(cat "$u/alias/data")" = data
 test -d "$u/empty"
 test -z "$(ls -A "$u/empty")"
 test "$(cat "$u/share/one")" = {mode}
 test "$(cat "$u/share/two")" = {mode}
-""".format(mode = mode)
+""".format(file_check = file_check, mode = mode)
     ctx.actions.write(script, "#!/bin/bash\nset -eu\n" + checks, is_executable = True)
     return [DefaultInfo(executable = script, runfiles = ctx.runfiles().merge_all(layers))]
 
@@ -68,6 +75,17 @@ union_test = rule(
     attrs = {
         "collision": attr.string(),
         "ordinary": attr.bool(),
+        "is_test_rule": attr.bool(default = True),
+    },
+)
+
+union_binary = rule(
+    implementation = _union_test,
+    executable = True,
+    attrs = {
+        "collision": attr.string(),
+        "ordinary": attr.bool(),
+        "is_test_rule": attr.bool(default = False),
     },
 )
 
@@ -86,3 +104,24 @@ marker_reader = rule(implementation = _marker_reader_impl)
 
 def repo_name(label):
     return Label(label).repo_name
+
+def _hardening_test_impl(ctx):
+    script = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(
+        script,
+        """#!/bin/bash
+set -eu
+test -d /sys
+test -z "$(ls -A /sys)"
+if touch /sys/probe 2>/dev/null; then
+    echo "/sys should be read-only" >&2
+    exit 1
+fi
+test "$(readlink /dev/ptmx)" = pts/ptmx
+python3 -c 'import os, pty; m, s = pty.openpty(); os.write(s, b"hi"); assert os.read(m, 2) == b"hi"; os.close(m); os.close(s)'
+""",
+        is_executable = True,
+    )
+    return [DefaultInfo(executable = script)]
+
+hardening_test = rule(implementation = _hardening_test_impl, test = True)

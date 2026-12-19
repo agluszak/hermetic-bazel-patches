@@ -1,6 +1,13 @@
-load(":fixture.bzl", "marker_reader", "repo_name", "union_test")
+load(":fixture.bzl", "hardening_test", "marker_reader", "repo_name", "union_binary", "union_test")
 
 union_test(name = "merged")
+
+union_binary(name = "merged_bin")
+
+union_binary(
+    name = "conflict_bin",
+    collision = "tree",
+)
 
 union_test(
     name = "ordinary",
@@ -52,3 +59,5 @@ platform(
 )
 
 marker_reader(name = "read_marker")
+
+hardening_test(name = "hardening")
