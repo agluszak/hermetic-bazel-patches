@@ -1,0 +1,54 @@
+load(":fixture.bzl", "marker_reader", "repo_name", "union_test")
+
+union_test(name = "merged")
+
+union_test(
+    name = "ordinary",
+    ordinary = True,
+)
+
+union_test(
+    name = "conflict",
+    collision = "tree",
+)
+
+union_test(
+    name = "prefix",
+    collision = "symlink",
+)
+
+union_test(
+    name = "duplicate",
+    collision = "file",
+)
+
+union_test(
+    name = "shadowed",
+    collision = "layer",
+)
+
+platform(
+    name = "exec_root_bad_digest",
+    exec_properties = {
+        "sandbox.hermetic_root_repo": repo_name("@fake_root_a//:BUILD.bazel"),
+        "sandbox.hermetic_root_digest": "digest-WRONG",
+    },
+)
+
+platform(
+    name = "exec_root_rbe",
+    exec_properties = {
+        "sandbox.hermetic_root_repo": repo_name("@fake_root_a//:BUILD.bazel"),
+        "sandbox.hermetic_root_digest": "digest-A",
+    },
+)
+
+platform(
+    name = "exec_root",
+    exec_properties = {
+        "sandbox.hermetic_root_repo": repo_name("@fake_root_a//:BUILD.bazel"),
+        "sandbox.hermetic_root_digest": "digest-A",
+    },
+)
+
+marker_reader(name = "read_marker")

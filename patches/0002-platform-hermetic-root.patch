@@ -1,0 +1,258 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/platform/PlatformUtils.java b/src/main/java/com/google/devtools/build/lib/analysis/platform/PlatformUtils.java
+index 386eccb..08c4462 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/platform/PlatformUtils.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/platform/PlatformUtils.java
+@@ -82,6 +82,7 @@ public final class PlatformUtils {
+     return key.startsWith("no-")
+         || key.startsWith("supports-")
+         || key.startsWith("disable-")
++        || key.startsWith("sandbox.")
+         || key.equals(ExecutionRequirements.LOCAL)
+         || key.equals(ExecutionRequirements.WORKER_KEY_MNEMONIC);
+   }
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+index ea401ff..cc0720a 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+@@ -227,6 +227,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
+         "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
+         "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
++        "//src/main/java/com/google/devtools/build/lib/analysis/platform",
+         "//src/main/java/com/google/devtools/build/lib/events",
+         "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
+         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
+@@ -241,6 +242,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/util:os",
+         "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
++        "//src/main/protobuf:failure_details_java_proto",
+         "//third_party/java/flogger",
+         "//third_party/java/guava:base",
+         "//third_party/java/guava:collect",
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+index f43e024..91c6a8b 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+@@ -19,6 +19,7 @@ import static com.google.devtools.build.lib.sandbox.LinuxSandboxCommandLineBuild
+ import static com.google.devtools.build.lib.sandbox.LinuxSandboxCommandLineBuilder.NetworkNamespace.NETNS_WITH_LOOPBACK;
+ import static com.google.devtools.build.lib.sandbox.LinuxSandboxCommandLineBuilder.NetworkNamespace.NO_NETNS;
+ import static java.nio.charset.StandardCharsets.ISO_8859_1;
++import static java.nio.charset.StandardCharsets.UTF_8;
+ 
+ import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
+@@ -38,6 +39,7 @@ import com.google.devtools.build.lib.actions.Spawn;
+ import com.google.devtools.build.lib.actions.Spawns;
+ import com.google.devtools.build.lib.actions.UserExecException;
+ import com.google.devtools.build.lib.actions.VirtualActionInput;
++import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
+ import com.google.devtools.build.lib.exec.TreeDeleter;
+ import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
+ import com.google.devtools.build.lib.exec.local.LocalExecutionOptions;
+@@ -49,11 +51,13 @@ import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
+ import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+ import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroup;
+ import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroupFactory;
++import com.google.devtools.build.lib.server.FailureDetails.Sandbox.Code;
+ import com.google.devtools.build.lib.shell.Command;
+ import com.google.devtools.build.lib.shell.CommandException;
+ import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Root;
+@@ -131,8 +135,15 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+     return Optional.empty();
+   }
+ 
++  private static final String HERMETIC_ROOT_REPO_PROP = "sandbox.hermetic_root_repo";
++  private static final String HERMETIC_ROOT_DIGEST_PROP = "sandbox.hermetic_root_digest";
++  private static final String HERMETIC_ROOT_DIGEST_FILE_PROP = "sandbox.hermetic_root_digest_file";
++  private static final String HERMETIC_MOUNTS_PROP = "sandbox.hermetic_mounts";
++  private static final String CONTAINER_IMAGE_PROP = "container-image";
++
+   private final FileSystem fileSystem;
+   private final Path execRoot;
++  private final Path outputBase;
+   private final boolean allowNetwork;
+   private final Path linuxSandbox;
+   private final Path sandboxBase;
+@@ -174,6 +185,7 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+                 /* alwaysCreate= */ false);
+     this.fileSystem = cmdEnv.getRuntime().getFileSystem();
+     this.execRoot = cmdEnv.getExecRoot();
++    this.outputBase = cmdEnv.getOutputBase();
+     this.allowNetwork = SandboxHelpers.shouldAllowNetwork(cmdEnv.getOptions());
+     this.linuxSandbox = LinuxSandboxUtil.getLinuxSandbox(cmdEnv.getBlazeWorkspace());
+     this.sandboxBase = sandboxBase;
+@@ -316,7 +328,7 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+             .setWritableFilesAndDirectories(writableDirs)
+             .setTmpfsDirectories(ImmutableSet.copyOf(getSandboxOptions().getSandboxTmpfsPath()))
+             .setBindMounts(
+-                prepareAndGetBindMounts(sandboxExecRoot, sandboxTmp, pathsUnderTmpToMount))
++                prepareAndGetBindMounts(spawn, sandboxExecRoot, sandboxTmp, pathsUnderTmpToMount))
+             .setUseFakeHostname(getSandboxOptions().getSandboxFakeHostname())
+             .setEnablePseudoterminal(getSandboxOptions().getSandboxExplicitPseudoterminal())
+             .setCreateNetworkNamespace(createNetworkNamespace ? getNetworkNamespace() : NO_NETNS)
+@@ -418,9 +430,15 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+   }
+ 
+   private ImmutableMap<Path, Path> prepareAndGetBindMounts(
+-      Path sandboxExecRoot, @Nullable Path sandboxTmp, ImmutableSet<Path> pathsUnderTmpToMount)
++      Spawn spawn,
++      Path sandboxExecRoot,
++      @Nullable Path sandboxTmp,
++      ImmutableSet<Path> pathsUnderTmpToMount)
+       throws UserExecException, IOException {
+     final SortedMap<Path, Path> userBindMounts = new TreeMap<>();
++    if (getSandboxOptions().getUseHermetic()) {
++      addPlatformHermeticRootMounts(spawn, userBindMounts);
++    }
+     SandboxHelpers.mountAdditionalPaths(
+         ImmutableMap.<String, String>builder()
+             .putAll(getSandboxOptions().getSandboxAdditionalMounts())
+@@ -479,6 +497,141 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+         .buildOrThrow();
+   }
+ 
++  private void addPlatformHermeticRootMounts(Spawn spawn, SortedMap<Path, Path> bindMounts)
++      throws UserExecException, IOException {
++    PlatformInfo platform = spawn.getExecutionPlatform();
++    if (platform == null) {
++      return;
++    }
++    ImmutableMap<String, String> props = platform.execProperties();
++    String rootRepo = props.get(HERMETIC_ROOT_REPO_PROP);
++    if (rootRepo == null || rootRepo.isEmpty()) {
++      return;
++    }
++    PathFragment repoFrag = PathFragment.create(rootRepo);
++    if (repoFrag.isAbsolute()
++        || repoFrag.containsUplevelReferences()
++        || repoFrag.segmentCount() != 1
++        || rootRepo.equals(".")) {
++      throw bindMountFailure(
++          String.format(
++              "Invalid %s '%s' on execution platform %s",
++              HERMETIC_ROOT_REPO_PROP, rootRepo, platform.label()));
++    }
++    Path rootDir = outputBase.getRelative("external").getRelative(repoFrag);
++    if (!rootDir.isDirectory()) {
++      throw bindMountFailure(
++          String.format(
++              "Hermetic root repository '%s' does not exist at %s (for execution platform %s)",
++              rootRepo, rootDir, platform.label()));
++    }
++
++    String expectedDigest = props.get(HERMETIC_ROOT_DIGEST_PROP);
++    if (expectedDigest == null || expectedDigest.isEmpty()) {
++      expectedDigest = extractSha256Digest(props.get(CONTAINER_IMAGE_PROP));
++    }
++    if (expectedDigest != null && !expectedDigest.isEmpty()) {
++      String digestRel = props.getOrDefault(HERMETIC_ROOT_DIGEST_FILE_PROP, "root.digest");
++      PathFragment digestFrag = PathFragment.create(digestRel);
++      if (digestFrag.isAbsolute()
++          || digestFrag.containsUplevelReferences()
++          || digestFrag.isEmpty()) {
++        throw bindMountFailure(
++            String.format(
++                "Invalid %s '%s' on execution platform %s",
++                HERMETIC_ROOT_DIGEST_FILE_PROP, digestRel, platform.label()));
++      }
++      Path digestPath = rootDir.getRelative(digestFrag);
++      if (!digestPath.isFile()) {
++        throw bindMountFailure(
++            String.format(
++                "Hermetic root digest file missing at %s (expected %s for execution platform %s)",
++                digestPath, expectedDigest, platform.label()));
++      }
++      String actualDigest = new String(FileSystemUtils.readContent(digestPath), UTF_8).trim();
++      if (!expectedDigest.equals(actualDigest)) {
++        throw bindMountFailure(
++            String.format(
++                "Hermetic root digest mismatch at %s: expected %s, found %s (for execution"
++                    + " platform %s)",
++                digestPath, expectedDigest, actualDigest, platform.label()));
++      }
++    }
++
++    String mountsSpec = props.get(HERMETIC_MOUNTS_PROP);
++    if (mountsSpec == null || mountsSpec.isEmpty()) {
++      for (String[] pair : new String[][] {{"usr", "/usr"}, {"usr/bin", "/bin"}, {"usr/lib", "/lib"}}) {
++        Path src = rootDir.getRelative(pair[0]);
++        if (!src.isDirectory()) {
++          throw bindMountFailure(
++              String.format(
++                  "Hermetic root directory '%s' missing under %s (for execution platform %s)",
++                  pair[0], rootDir, platform.label()));
++        }
++        bindMounts.put(fileSystem.getPath(pair[1]), src);
++      }
++      for (String[] pair : new String[][] {{"usr/lib64", "/lib64"}, {"etc", "/etc"}}) {
++        Path src = rootDir.getRelative(pair[0]);
++        if (src.isDirectory()) {
++          bindMounts.put(fileSystem.getPath(pair[1]), src);
++        }
++      }
++      return;
++    }
++
++    for (String entry : mountsSpec.split(",")) {
++      String trimmed = entry.trim();
++      if (trimmed.isEmpty()) {
++        continue;
++      }
++      int colon = trimmed.indexOf(':');
++      if (colon <= 0 || colon == trimmed.length() - 1 || trimmed.indexOf(':', colon + 1) != -1) {
++        throw bindMountFailure(
++            String.format(
++                "Invalid %s entry '%s' on execution platform %s (expected rel_src:abs_dst)",
++                HERMETIC_MOUNTS_PROP, trimmed, platform.label()));
++      }
++      PathFragment srcFrag = PathFragment.create(trimmed.substring(0, colon));
++      PathFragment dstFrag = PathFragment.create(trimmed.substring(colon + 1));
++      if (srcFrag.isAbsolute()
++          || srcFrag.containsUplevelReferences()
++          || srcFrag.isEmpty()
++          || !dstFrag.isAbsolute()
++          || dstFrag.containsUplevelReferences()) {
++        throw bindMountFailure(
++            String.format(
++                "Invalid %s entry '%s' on execution platform %s",
++                HERMETIC_MOUNTS_PROP, trimmed, platform.label()));
++      }
++      Path src = rootDir.getRelative(srcFrag);
++      if (!src.exists()) {
++        throw bindMountFailure(
++            String.format(
++                "Hermetic root mount source '%s' missing under %s (for execution platform %s)",
++                srcFrag, rootDir, platform.label()));
++      }
++      bindMounts.put(fileSystem.getPath(dstFrag), src);
++    }
++  }
++
++  @Nullable
++  private static String extractSha256Digest(@Nullable String containerImage) {
++    if (containerImage == null) {
++      return null;
++    }
++    int idx = containerImage.indexOf("@sha256:");
++    if (idx < 0) {
++      return null;
++    }
++    String digest = containerImage.substring(idx + "@sha256:".length()).trim();
++    return digest.isEmpty() ? null : digest;
++  }
++
++  private static UserExecException bindMountFailure(String message) {
++    return new UserExecException(
++        SandboxHelpers.createFailureDetail(message, Code.BIND_MOUNT_ANALYSIS_FAILURE));
++  }
++
+   @Override
+   public void verifyPostCondition(
+       Spawn originalSpawn, SandboxedSpawn sandbox, SpawnExecutionContext context)

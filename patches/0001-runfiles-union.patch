@@ -1,0 +1,567 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java b/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
+index 5b9692d..7e94589 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
++++ b/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
+@@ -41,6 +41,7 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
+ import com.google.devtools.common.options.OptionsProvider;
+ import java.io.Closeable;
+ import java.io.IOException;
++import java.util.List;
+ import java.util.Map;
+ import java.util.SortedMap;
+ import javax.annotation.Nullable;
+@@ -66,6 +67,11 @@ public class ActionExecutionContext implements Closeable, ActionContext.ActionCo
+       return execPath;
+     }
+ 
++    @Override
++    public List<SymlinkEntry> getUnionLayers() {
++      return wrapped.getUnionLayers();
++    }
++
+     @Override
+     public SortedMap<PathFragment, Artifact> getMapping() {
+       return wrapped.getMapping();
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/BUILD b/src/main/java/com/google/devtools/build/lib/actions/BUILD
+index 00de0c1..579b5cb 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/actions/BUILD
+@@ -414,6 +414,7 @@ java_library(
+         ":action_lookup_key",
+         ":action_lookup_value",
+         ":artifacts",
++        ":exec_exception",
+         ":file_metadata",
+         ":fileset_output_tree",
+         ":localhost_capacity",
+@@ -703,10 +704,12 @@ java_library(
+         ":file_metadata",
+         ":fileset_output_tree",
+         ":runfiles_tree",
++        "//src/main/java/com/google/devtools/build/lib/analysis:symlink_entry",
+         "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
+         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
+         "//src/main/java/com/google/devtools/build/lib/util",
+         "//src/main/java/com/google/devtools/build/lib/util:hash_codes",
++        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//third_party/java/guava:base",
+         "//third_party/java/guava:collect",
+     ],
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
+index b98f063..0a445bb 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
++++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
+@@ -15,6 +15,8 @@ package com.google.devtools.build.lib.actions;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ import static com.google.common.base.Preconditions.checkNotNull;
++import static com.google.devtools.build.lib.actions.RunfilesTree.UNION_LAYERS;
++import static com.google.devtools.build.lib.actions.RunfilesTree.UNION_ROOT;
+ 
+ import com.google.common.base.MoreObjects;
+ import com.google.common.collect.ImmutableList;
+@@ -24,6 +26,10 @@ import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+ import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
+ import com.google.devtools.build.lib.util.Fingerprint;
+ import com.google.devtools.build.lib.util.HashCodes;
++import com.google.devtools.build.lib.vfs.PathFragment;
++import java.util.HashMap;
++import java.util.SortedMap;
++import java.util.TreeMap;
+ 
+ /**
+  * The artifacts behind a runfiles tree.
+@@ -81,13 +87,102 @@ public final class RunfilesArtifactValue implements RichArtifactData {
+ 
+     // Compute the digest of this runfiles tree by combining its layout and the digests of every
+     // artifact it references.
++    this.projected = project();
+     this.metadata = FileArtifactValue.createSymlinkTreeProxy(computeDigest());
+   }
+ 
++  private final SortedMap<PathFragment, Artifact> projected;
++
++  /** The execution layout shared by local input expansion and remote Merkle construction. */
++  public SortedMap<PathFragment, Artifact> getExecutionMapping() {
++    return projected == null ? runfilesTree.getMapping() : projected;
++  }
++
++  private SortedMap<PathFragment, Artifact> project() {
++    if (runfilesTree.getUnionLayers().isEmpty()) {
++      return null;
++    }
++    var raw = runfilesTree.getMapping();
++    var claims = new HashMap<PathFragment, Artifact>();
++    for (var link : runfilesTree.getUnionLayers()) {
++      var path = link.getPath();
++      var previous = claims.put(path, link.getArtifact());
++      checkArgument(
++          previous == null,
++          "Duplicate union layer entry %s from %s and %s",
++          path,
++          previous,
++          link.getArtifact());
++      checkArgument(link.getArtifact().equals(raw.get(path)), "Obscured union input %s", path);
++    }
++    var result = new TreeMap<PathFragment, Artifact>(PathFragment.HIERARCHICAL_COMPARATOR);
++    var owners = new HashMap<PathFragment, PathFragment>();
++    var empty = new HashMap<PathFragment, Artifact>();
++    var contents = new HashMap<Artifact, TreeArtifactValue>();
++    forEachTree(contents::put);
++    for (var entry : raw.entrySet()) {
++      PathFragment path = entry.getKey();
++      Artifact input = entry.getValue();
++      checkArgument(!path.startsWith(UNION_ROOT), "Reserved union path: %s", path);
++      if (!path.startsWith(UNION_LAYERS)) {
++        result.put(path, input);
++        continue;
++      }
++      checkArgument(
++          path.segmentCount() > 2
++              && input != null
++              && !input.isFileset()
++              && claims.containsKey(path),
++          "Invalid union input: %s",
++          path);
++      var dest = UNION_ROOT.getRelative(path.subFragment(2));
++      if (input.isTreeArtifact()) {
++        var children = checkNotNull(contents.get(input), "%s", input).getChildren();
++        if (children.isEmpty()) {
++          empty.put(dest, input);
++        }
++        for (var child : children) {
++          var leaf = dest.getRelative(child.getParentRelativePath());
++          var previous = owners.put(leaf, path);
++          checkArgument(
++              previous == null, "Duplicate union path %s from %s and %s", leaf, previous, path);
++          result.put(leaf, child);
++        }
++      } else {
++        var previous = owners.put(dest, path);
++        checkArgument(
++            previous == null, "Duplicate union path %s from %s and %s", dest, previous, path);
++        result.put(dest, input);
++      }
++    }
++    // A nonempty directory is represented by its children, never by a second DirectoryNode.
++    var keys = new java.util.ArrayList<>(empty.keySet());
++    keys.sort(PathFragment.HIERARCHICAL_COMPARATOR.reversed());
++    for (var dir : keys) {
++      checkArgument(!result.containsKey(dir), "File and directory both claim %s", dir);
++      var next = result.higherKey(dir);
++      if (next == null || !next.startsWith(dir)) {
++        result.put(dir, empty.get(dir));
++      }
++    }
++    PathFragment previous = null;
++    for (var path : result.keySet()) {
++      if (path.startsWith(UNION_ROOT)) {
++        checkArgument(
++            previous == null || !path.startsWith(previous),
++            "Union prefix conflict: %s and %s",
++            previous,
++            path);
++        previous = path;
++      }
++    }
++    return java.util.Collections.unmodifiableSortedMap(result);
++  }
++
+   private byte[] computeDigest() {
+     Fingerprint result = new Fingerprint();
+ 
+-    var mapping = runfilesTree.getMapping();
++    var mapping = getExecutionMapping();
+     result.addInt(mapping.size());
+     mapping.forEach(
+         (path, artifact) -> {
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
+index ac6fcf2..962a594 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
++++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
+@@ -20,6 +20,7 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.Run
+ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+ import com.google.devtools.build.lib.util.Fingerprint;
+ import com.google.devtools.build.lib.vfs.PathFragment;
++import java.util.List;
+ import java.util.SortedMap;
+ import javax.annotation.Nullable;
+ 
+@@ -27,6 +28,14 @@ import javax.annotation.Nullable;
+ // TODO(bazel-team): Ideally we could refer to Runfiles objects directly here, but current package
+ // structure makes this difficult. Consider moving things around to make this possible.
+ public interface RunfilesTree {
++  PathFragment UNION_LAYERS = PathFragment.create("_union_layers");
++  PathFragment UNION_ROOT = PathFragment.create("_union");
++
++  /** Original claims, before ordinary runfiles mapping can shadow duplicate paths. */
++  default List<SymlinkEntry> getUnionLayers() {
++    return List.of();
++  }
++
+   /** Returns the exec path of the root directory of the runfiles tree. */
+   PathFragment getExecPath();
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
+index 8e55ea6..428d7bc 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
++++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
+@@ -22,6 +22,7 @@ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
+ import com.google.devtools.build.lib.cmdline.Label;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+ import com.google.devtools.build.lib.concurrent.ThreadSafety.Immutable;
++import com.google.devtools.build.lib.server.FailureDetails;
+ import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+ import com.google.devtools.build.lib.util.Fingerprint;
+ import com.google.devtools.build.lib.vfs.BulkDeleter;
+@@ -95,26 +96,33 @@ public final class RunfilesTreeAction extends AbstractAction implements RichData
+ 
+   @Override
+   public RichArtifactData reconstructRichDataOnActionCacheHit(
+-      InputMetadataProvider inputMetadataProvider) {
++      InputMetadataProvider inputMetadataProvider) throws ActionExecutionException {
+     try {
+       return createRunfilesArtifactValue(inputMetadataProvider);
++    } catch (IllegalArgumentException e) {
++      if (runfilesTree.getUnionLayers().isEmpty()) {
++        throw e;
++      }
++      throw ActionExecutionException.fromExecException(
++          new UserExecException(
++              FailureDetails.FailureDetail.newBuilder()
++                  .setMessage(e.getMessage())
++                  .setExecution(
++                      FailureDetails.Execution.newBuilder()
++                          .setCode(
++                              FailureDetails.Execution.Code.SYMLINK_TREE_CREATION_IO_EXCEPTION))
++                  .build()),
++          this);
+     } catch (IOException e) {
+-      // On action cache hits, all input metadata should already be in RAM
+       throw new IllegalStateException(e);
+     }
+   }
+ 
+   @Override
+-  public ActionResult execute(ActionExecutionContext actionExecutionContext) {
+-    try {
+-      RunfilesArtifactValue runfilesArtifactValue =
+-          createRunfilesArtifactValue(
+-              actionExecutionContext.getInputMetadataProvider());
+-      actionExecutionContext.setRichArtifactData(runfilesArtifactValue);
+-    } catch (IOException e) {
+-      throw new IllegalStateException(e);
+-    }
+-
++  public ActionResult execute(ActionExecutionContext actionExecutionContext)
++      throws ActionExecutionException {
++    actionExecutionContext.setRichArtifactData(
++        reconstructRichDataOnActionCacheHit(actionExecutionContext.getInputMetadataProvider()));
+     return ActionResult.EMPTY;
+   }
+ 
+@@ -134,8 +142,10 @@ public final class RunfilesTreeAction extends AbstractAction implements RichData
+       ActionKeyContext actionKeyContext,
+       @Nullable InputMetadataProvider inputMetadataProvider,
+       Fingerprint fp) {
+-    // Only the set of inputs matters, and the dependency checker is
+-    // responsible for considering those.
++    if (!runfilesTree.getUnionLayers().isEmpty()) {
++      // Changing only a destination can turn a valid union into a collision.
++      runfilesTree.fingerprint(actionKeyContext, fp, false);
++    }
+   }
+ 
+   @Nullable
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
+index 8a687d7..618617f 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
+@@ -54,6 +54,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
+ import java.lang.ref.WeakReference;
+ import java.util.Collections;
+ import java.util.LinkedHashSet;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.SortedMap;
+@@ -119,6 +120,7 @@ public final class RunfilesSupport {
+      */
+     @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
+ 
++    private final List<SymlinkEntry> unionLayers;
+     private final boolean buildRunfileLinks;
+     private final RunfileSymlinksMode runfileSymlinksMode;
+ 
+@@ -129,9 +131,16 @@ public final class RunfilesSupport {
+         @Nullable ArtifactRoot originatingTargetRoot,
+         boolean buildRunfileLinks,
+         boolean cacheMapping,
++        boolean enableUnion,
+         RunfileSymlinksMode runfileSymlinksMode) {
+       this.execPath = execPath;
+       this.runfiles = runfiles;
++      this.unionLayers =
++          enableUnion
++              ? runfiles.getRootSymlinks().toList().stream()
++                  .filter(entry -> entry.getPath().startsWith(UNION_LAYERS))
++                  .toList()
++              : List.of();
+       this.repoMappingManifest = repoMappingManifest;
+       this.originatingTargetRoot = originatingTargetRoot;
+       this.buildRunfileLinks = buildRunfileLinks;
+@@ -148,6 +157,7 @@ public final class RunfilesSupport {
+           /* originatingTargetRoot= */ null,
+           /* buildRunfileLinks= */ false,
+           /* cacheMapping= */ false,
++          /* enableUnion= */ false,
+           RunfileSymlinksMode.CREATE);
+     }
+ 
+@@ -160,9 +170,15 @@ public final class RunfilesSupport {
+           /* originatingTargetRoot= */ null,
+           /* buildRunfileLinks= */ false,
+           cacheMapping,
++          /* enableUnion= */ false,
+           RunfileSymlinksMode.CREATE);
+     }
+ 
++    @Override
++    public List<SymlinkEntry> getUnionLayers() {
++      return unionLayers;
++    }
++
+     @Override
+     public PathFragment getExecPath() {
+       return execPath;
+@@ -230,6 +246,9 @@ public final class RunfilesSupport {
+     @Override
+     public void fingerprint(
+         ActionKeyContext actionKeyContext, Fingerprint fp, boolean digestAbsolutePaths) {
++      if (!unionLayers.isEmpty()) {
++        fp.addString("bazel-runfiles-union-v1");
++      }
+       runfiles.fingerprint(actionKeyContext, fp, digestAbsolutePaths, originatingTargetRoot);
+     }
+ 
+@@ -351,6 +370,7 @@ public final class RunfilesSupport {
+             preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
+             buildRunfileLinks,
+             cacheRunfilesMappings(ruleContext),
++            ruleContext.getConfiguration().getOptions().get(CoreOptions.class).getRunfilesUnion(),
+             runfileSymlinksMode);
+ 
+     createRunfilesTreeArtifactAction(
+@@ -592,6 +612,7 @@ public final class RunfilesSupport {
+             preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
+             buildRunfilesLinks,
+             false,
++            ruleContext.getConfiguration().getOptions().get(CoreOptions.class).getRunfilesUnion(),
+             ruleContext.getConfiguration().getRunfileSymlinksMode());
+     PathFragment rootRelativePath = runfilesTreeArtifact.getRootRelativePath();
+     PathFragment manifestPath =
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/config/CoreOptions.java b/src/main/java/com/google/devtools/build/lib/analysis/config/CoreOptions.java
+index 9a33045..10648fa 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/config/CoreOptions.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/config/CoreOptions.java
+@@ -546,6 +546,16 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
+               + " fail to run when false.")
+   public abstract boolean getBuildRunfileManifests();
+ 
++  @Option(
++      name = "experimental_runfiles_union",
++      defaultValue = "false",
++      documentationCategory = OptionDocumentationCategory.OUTPUT_SELECTION,
++      effectTags = {OptionEffectTag.AFFECTS_OUTPUTS},
++      help =
++          "Merge root symlinks under _union_layers/<id>/<path> into _union/<path> for sandboxed and"
++              + " remote spawns. Conflicting paths are errors.")
++  public abstract boolean getRunfilesUnion();
++
+   @Option(
+       name = "build_runfile_links",
+       defaultValue = "true",
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/BUILD b/src/main/java/com/google/devtools/build/lib/exec/BUILD
+index 393d6c6..664d55b 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/exec/BUILD
+@@ -266,6 +266,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+         "//src/main/java/com/google/devtools/build/lib/actions:fileset_output_symlink",
+         "//src/main/java/com/google/devtools/build/lib/actions:fileset_output_tree",
++        "//src/main/java/com/google/devtools/build/lib/actions:runfiles_metadata",
+         "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
+         "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
+         "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java b/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
+index f224bb6..2687eea 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
++++ b/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
+@@ -170,12 +170,15 @@ public final class SpawnInputExpander {
+                   : parentPath.getRelative(child.getParentRelativePath()),
+               input);
+         }
+-        case Artifact runfilesTreeArtifact when runfilesTreeArtifact.isRunfilesTree() ->
+-            addSingleRunfilesTreeToInputs(
+-                inputMetadataProvider.getRunfilesMetadata(runfilesTreeArtifact).getRunfilesTree(),
+-                inputMap,
+-                inputMetadataProvider,
+-                pathMapper);
++        case Artifact runfilesTreeArtifact when runfilesTreeArtifact.isRunfilesTree() -> {
++          var value = inputMetadataProvider.getRunfilesMetadata(runfilesTreeArtifact);
++          addSingleRunfilesTreeToInputs(
++              inputMap,
++              value.getRunfilesTree().getExecPath(),
++              value.getExecutionMapping(),
++              inputMetadataProvider,
++              pathMapper);
++        }
+         case Artifact fileset when fileset.isFileset() ->
+             addFilesetManifest(
+                 fileset.getExecPath(),
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/merkletree/MerkleTreeComputer.java b/src/main/java/com/google/devtools/build/lib/remote/merkletree/MerkleTreeComputer.java
+index d25b334..744aec3 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/merkletree/MerkleTreeComputer.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/merkletree/MerkleTreeComputer.java
+@@ -977,7 +977,7 @@ public final class MerkleTreeComputer {
+             ImmutableList.sortedCopyOf(
+                 Map.Entry.comparingByKey(HIERARCHICAL_COMPARATOR),
+                 // Values in this entry set may be null, which represents an empty runfile.
+-                runfilesArtifactValue.getRunfilesTree().getMapping().entrySet()),
++                runfilesArtifactValue.getExecutionMapping().entrySet()),
+         Map.Entry::getKey,
+         Map.Entry::getValue,
+         isTool,
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+index 80edc71..ea401ff 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
+@@ -225,6 +225,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
+         "//src/main/java/com/google/devtools/build/lib/actions:execution_requirements",
+         "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
++        "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
+         "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
+         "//src/main/java/com/google/devtools/build/lib/events",
+         "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java
+index a5a24de..ace6c5b 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java
+@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.util.CommandFailureUtils;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Symlinks;
+ import java.io.IOException;
+ import java.util.Collection;
+@@ -48,7 +49,10 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
+   private final Set<Path> createdReadOnlyInputDirs = new HashSet<>();
+   @Nullable private final ImmutableList<String> interactiveDebugArguments;
+ 
++  private final ImmutableList<PathFragment> unionRoots;
++
+   public HardlinkedSandboxedSpawn(
++      ImmutableList<PathFragment> unionRoots,
+       Path sandboxPath,
+       Path sandboxExecRoot,
+       ImmutableList<String> arguments,
+@@ -74,6 +78,7 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
+         sandboxDebugPath,
+         statisticsPath,
+         mnemonic);
++    this.unionRoots = unionRoots;
+     this.sandboxDebug = sandboxDebug;
+     // Ignore writable paths outside sandboxPath (e.g. /tmp, which may be an ancestor of
+     // sandboxPath) and sandboxPath itself (where readOnlyInputsRoot would also be writable).
+@@ -86,6 +91,59 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
+     this.interactiveDebugArguments = interactiveDebugArguments;
+   }
+ 
++  @Override
++  protected void filterInputsAndDirsToCreate(Set<PathFragment> files, Set<PathFragment> dirs)
++      throws IOException, InterruptedException {
++    for (PathFragment prefix : unionRoots) {
++      stageUnion(prefix, files, dirs);
++    }
++  }
++
++  private void stageUnion(PathFragment prefix, Set<PathFragment> files, Set<PathFragment> dirs)
++      throws IOException, InterruptedException {
++    if (prefix.isAbsolute() || prefix.containsUplevelReferences()) {
++      throw new IOException("Invalid union root: " + prefix);
++    }
++    if (files.stream().noneMatch(f -> f.startsWith(prefix))) {
++      return;
++    }
++    Path out = readOnlyInputsRoot.getRelative(prefix);
++    SandboxHelpers.createDirectoryAndParentsInSandboxRoot(
++        out, createdReadOnlyInputDirs, sandboxPath);
++    // Create all parent directories before installing any symlinks.
++    for (var dir : dirs) {
++      if (dir.startsWith(prefix)) {
++        SandboxHelpers.createDirectoryAndParentsInSandboxRoot(
++            readOnlyInputsRoot.getRelative(dir), createdReadOnlyInputDirs, sandboxPath);
++      }
++    }
++    for (var file : files) {
++      if (!file.startsWith(prefix)) {
++        continue;
++      }
++      if (Thread.interrupted()) {
++        throw new InterruptedException();
++      }
++      var target = readOnlyInputsRoot.getRelative(file);
++      var link = inputs.getSymlinks().get(file);
++      Path source = inputs.getFiles().get(file);
++      if (link != null) {
++        target.createSymbolicLink(link);
++      } else if (source == null) {
++        FileSystemUtils.createEmptyFile(target);
++      } else {
++        hardLinkRecursive(source, target);
++      }
++    }
++    files.removeIf(f -> f.startsWith(prefix));
++    dirs.removeIf(f -> f.startsWith(prefix));
++    // Keep the runfiles path identical to REAPI, using one link for the complete directory.
++    Path target = sandboxExecRoot.getRelative(prefix);
++    target.getParentDirectory().createDirectoryAndParents();
++    target.createSymbolicLink(
++        FileSystemUtils.relativePath(target.getParentDirectory().asFragment(), out.asFragment()));
++  }
++
+   @Override
+   protected void copyFile(Path source, Path target) throws IOException {
+     hardLinkRecursive(source, target);
+diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+index 6221bbd..f43e024 100644
+--- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
++++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
+@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.actions.ExecException;
+ import com.google.devtools.build.lib.actions.ExecutionRequirements;
+ import com.google.devtools.build.lib.actions.FileArtifactValue;
+ import com.google.devtools.build.lib.actions.FileContentsProxy;
++import com.google.devtools.build.lib.actions.RunfilesTree;
+ import com.google.devtools.build.lib.actions.Spawn;
+ import com.google.devtools.build.lib.actions.Spawns;
+ import com.google.devtools.build.lib.actions.UserExecException;
+@@ -348,7 +349,17 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+     commandLineBuilder.setStatisticsPath(statisticsPath);
+     if (sandboxOptions.getUseHermetic()) {
+       commandLineBuilder.setHermeticSandboxPath(sandboxPath);
++      var unionRoots = ImmutableList.<PathFragment>builder();
++      var metadataProvider = context.getInputMetadataProvider();
++      if (metadataProvider != null && metadataProvider.getRunfilesTrees() != null) {
++        for (var tree : metadataProvider.getRunfilesTrees()) {
++          if (!tree.getUnionLayers().isEmpty()) {
++            unionRoots.add(tree.getExecPath().getRelative(RunfilesTree.UNION_ROOT));
++          }
++        }
++      }
+       return new HardlinkedSandboxedSpawn(
++          unionRoots.build(),
+           sandboxPath,
+           sandboxExecRoot,
+           commandLineBuilder.buildForCommand(spawn.getArguments()),

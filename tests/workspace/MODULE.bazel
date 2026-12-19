@@ -1,0 +1,4 @@
+module(name = "union_test")
+
+roots = use_extension(":root_repo.bzl", "roots_ext")
+use_repo(roots, "fake_root_a", "fake_root_b")

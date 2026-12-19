@@ -1,0 +1,64 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            bazelisk_sha256: 37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+            bootstrap_sha256: 24f30faa845410547a4fdeaa8d083e2eb9e95438b996ca76a0102ff8ef171334
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            bazelisk_sha256: 202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf
+            bootstrap_sha256: 41349440c343005f0531ad128df3d3da58e39d5b50bda3eb495e186c2e0bd23b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure host user namespaces for Bazel sandbox
+        run: |
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Install Bazelisk
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-${{ matrix.arch }}" -o bazelisk
+          echo "${{ matrix.bazelisk_sha256 }}  bazelisk" | sha256sum -c
+          chmod +x bazelisk
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Build patched Bazel
+        id: build
+        env:
+          BAZELISK_VERIFY_SHA256: ${{ matrix.bootstrap_sha256 }}
+        run: ./build.sh --jobs=4
+
+      - name: Test local and remote execution
+        run: ./tests/test.sh "dist/${{ steps.build.outputs.name }}"
+
+      - name: Upload binary and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: |
+            dist/${{ steps.build.outputs.name }}
+            dist/${{ steps.build.outputs.name }}.sha256
+          compression-level: 0
+          if-no-files-found: error

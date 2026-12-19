@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Test the packaged server in a workspace unrelated to the Bazel source tree.
+set -euo pipefail
+binary=$(realpath "${1:?pass the path to the patched Bazel executable}")
+here=$(dirname "$(realpath "$0")")
+mkdir -p "$HOME/.cache"
+work=$(mktemp -d "$HOME/.cache/bazel-union-test.XXXXXXXX")
+trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+cp -r "$here/workspace" "$work/"
+cd "$work/workspace"
+bazel=("$binary" --batch --ignore_all_rc_files --output_base="$work/output")
+common=(--repo_contents_cache="$work/repo_cache")
+sandbox=("${common[@]}" --experimental_use_hermetic_linux_sandbox --spawn_strategy=linux-sandbox
+         --sandbox_add_mount_pair=/usr --sandbox_add_mount_pair=/usr/bin:/bin
+         --sandbox_add_mount_pair=/usr/lib:/lib --sandbox_add_mount_pair=/etc
+         --sandbox_add_mount_pair=/tmp --sandbox_tmpfs_path=/tmp)
+if [[ -d /usr/lib64 ]]; then sandbox+=(--sandbox_add_mount_pair=/usr/lib64:/lib64); fi
+
+"${bazel[@]}" test "${sandbox[@]}" --test_output=errors //:ordinary
+"${bazel[@]}" test "${sandbox[@]}" --test_output=errors --experimental_runfiles_union //:merged
+if "${bazel[@]}" build "${sandbox[@]}" --experimental_runfiles_union --keep_going \
+    //:conflict //:prefix //:duplicate //:shadowed > "$work/conflicts" 2>&1; then
+    echo "Expected the invalid runfiles layouts to fail during build" >&2
+    exit 1
+fi
+expect_failure() {
+    grep -E "from target //:$1\\).*($2)" "$work/conflicts" || { cat "$work/conflicts"; exit 1; }
+}
+expect_failure conflict 'Duplicate union path'
+expect_failure prefix 'Union prefix conflict'
+expect_failure duplicate 'Duplicate union path'
+expect_failure shadowed 'Duplicate union layer entry|Obscured union input'
+
+# Verify platform-driven hermetic root mounts, digest verification, and action-key invalidation.
+"${bazel[@]}" fetch "${common[@]}" @fake_root_a//:root.digest @fake_root_b//:root.digest
+plat_sandbox=("${common[@]}" --experimental_use_hermetic_linux_sandbox --spawn_strategy=linux-sandbox
+              --sandbox_add_mount_pair=/tmp --sandbox_tmpfs_path=/tmp)
+"${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root //:read_marker
+test "$(cat bazel-bin/read_marker.out)" = "root-A"
+if "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root_bad_digest \
+    //:read_marker > "$work/bad_digest" 2>&1; then
+    echo "Expected mismatched hermetic root digest to fail" >&2
+    exit 1
+fi
+grep -F 'Hermetic root digest mismatch' "$work/bad_digest" || { cat "$work/bad_digest"; exit 1; }
+# Update the same platform label to root-B using container-image @sha256: digest extraction.
+sed -i '/name = "exec_root"/,/^)/ {
+    s|@fake_root_a//:BUILD.bazel|@fake_root_b//:BUILD.bazel|
+    s|"sandbox.hermetic_root_digest": "digest-A"|"container-image": "docker://example.invalid/root@sha256:digest-B"|
+}' BUILD.bazel
+# Only the last platform (exec_root) changed; rebuild without clean to verify explicit-env invalidation.
+"${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root //:read_marker
+test "$(cat bazel-bin/read_marker.out)" = "root-B"
+
+# Use the upstream self-test cluster with private loopback and no external executor.
+case $(uname -m) in
+    x86_64) sha=3385b09797af75c4e53d5a61c24662e909ffa8096e1942d781bd21e67095eda7 ;;
+    aarch64) sha=d8a53a461f4d736515c6f1d990db3a6f91a4f59210177f310096701840822074 ;;
+    *) exit 1 ;;
+esac
+curl -fsSL --retry 3 "https://github.com/TraceMachina/nativelink/releases/download/v1.10.3/nativelink-1.10.3-$(uname -m)-unknown-linux-musl.tar.gz" -o "$work/nl.tgz"
+curl -fsSL --retry 3 https://raw.githubusercontent.com/TraceMachina/nativelink/v1.10.3/nativelink-config/examples/local_rbe_self_test.json5 -o "$work/config.json5"
+echo "$sha  $work/nl.tgz" | sha256sum -c
+echo "9c3b5180ee8a8352f9b6f8fee17e2e653d959a2372a28fde3f37a26872543cf1  $work/config.json5" | sha256sum -c
+tar -xzf "$work/nl.tgz" -C "$work" nativelink
+sed "s|/tmp/nativelink-local-rbe-test|$work/native|g; s|0[.]0[.]0[.]0|127.0.0.1|g" \
+    "$work/config.json5" > "$work/serve.json5"
+install=$("${bazel[@]}" info install_base)
+"$install/linux-sandbox" -N -W "$work" -w "$install.lock" -- \
+    /bin/bash "$here/remote.sh" "$work" "${bazel[@]}"
