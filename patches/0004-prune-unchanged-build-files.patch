@@ -1,0 +1,826 @@
+From 88470e01a09a6fce86020e267c38c72e001013fe Mon Sep 17 00:00:00 2001
+From: Fabian Meumertzheim <fabian@meumertzhe.im>
+Date: Fri, 11 Dec 2026 11:55:11 -0800
+Subject: [PATCH] Don't reload packages whose BUILD and .bzl files were
+ rewritten unchanged (#31563)
+
+Backport of https://github.com/bazelbuild/bazel/commit/88470e01a09a6fce86020e267c38c72e001013fe
+Upstream issue: https://github.com/bazelbuild/bazel/issues/27177
+Upstream fix: https://github.com/bazelbuild/bazel/pull/31563
+
+Remove this patch when the pinned Bazel release contains the fix above.
+Check for an equivalent cherry-pick on release branches.
+
+The hermetic Linux sandbox changes source ctime when staging hardlinks.
+This fix compares content digests for BUILD, BUILD.bazel, .bzl and .scl
+files so unchanged definitions do not invalidate dependent packages.
+The broader hardlink issue remains separate:
+https://github.com/bazelbuild/bazel/issues/27226
+
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/FileStateValue.java b/src/main/java/com/google/devtools/build/lib/actions/FileStateValue.java
+index 0edf63d2267f09..32d3d0cbda9d41 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/FileStateValue.java
++++ b/src/main/java/com/google/devtools/build/lib/actions/FileStateValue.java
+@@ -25,6 +25,7 @@
+ import com.google.devtools.build.lib.skyframe.serialization.autocodec.SerializationConstant;
+ import com.google.devtools.build.lib.util.Fingerprint;
+ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.Dirent;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileStatusWithDigest;
+@@ -102,15 +103,50 @@ public static FileStateValue create(
+           throw new InconsistentFilesystemException(
+               "File " + rootedPath + " found in directory, but stat failed");
+         }
+-        yield createWithStatNoFollow(
+-            path,
+-            checkNotNull(FileStatusWithDigestAdapter.maybeAdapt(stat), rootedPath),
+-            syscallCache,
+-            tsgm);
++        FileStateValue value =
++            createWithStatNoFollow(
++                path,
++                checkNotNull(FileStatusWithDigestAdapter.maybeAdapt(stat), rootedPath),
++                syscallCache,
++                tsgm);
++        if (value instanceof RegularFileStateValueWithContentsProxy && shouldComputeDigest(path)) {
++          try {
++            // A cached digest is validated against the file's metadata, so the dependence on its
++            // ctime that createWithStatNoFollow registered with the tsgm remains. Without a
++            // contents proxy, checks for modifications during action execution skip this file, as
++            // they do on filesystems that provide digests. A proxy would become stale once a touch
++            // of the file is pruned.
++            yield new RegularFileStateValueWithDigest(
++                stat.getSize(), DigestUtils.manuallyComputeDigest(path, stat));
++          } catch (IOException _) {
++            // Whoever consumes the file reads it again and reports the error.
++          }
++        }
++        yield value;
+       }
+     };
+   }
+ 
++  /**
++   * Returns whether to compute a digest for the given regular file even if the filesystem doesn't
++   * provide one, so that touching the file without changing its contents doesn't change its {@link
++   * FileStateValue}.
++   */
++  private static boolean shouldComputeDigest(Path path) {
++    // Packages, compiled .bzl files and configured targets are never compared for equality, so the
++    // FileStateValue of these files is the only place where a touch can be pruned. Checking an
++    // unchanged file is a lookup in the digest cache, so without the cache, every check would read
++    // the file.
++    if (!DigestUtils.isCacheEnabled()) {
++      return false;
++    }
++    String pathString = path.getPathString();
++    return pathString.endsWith("/BUILD")
++        || pathString.endsWith("/BUILD.bazel")
++        || pathString.endsWith(".bzl")
++        || pathString.endsWith(".scl");
++  }
++
+   public static FileStateValue createWithStatNoFollow(
+       Path path,
+       FileStatusWithDigest statNoFollow,
+diff --git a/src/main/java/com/google/devtools/build/lib/runtime/CacheFileDigestsModule.java b/src/main/java/com/google/devtools/build/lib/runtime/CacheFileDigestsModule.java
+index a1a6da238608ef..58c863a58eeb43 100644
+--- a/src/main/java/com/google/devtools/build/lib/runtime/CacheFileDigestsModule.java
++++ b/src/main/java/com/google/devtools/build/lib/runtime/CacheFileDigestsModule.java
+@@ -47,8 +47,8 @@ public abstract static class Options extends OptionsBase {
+                 + "be noted from file metadata. When not 0, the number indicates the size of the "
+                 + "cache as the number of file digests to be cached. Each cached digest takes "
+                 + "roughly 100 bytes of heap. The cache is most effective when it can hold the "
+-                + "digests of all files that a build digests, which includes source files and "
+-                + "outputs of locally executed actions.")
++                + "digests of all files that a build digests, which includes source files, BUILD "
++                + "and .bzl files and outputs of locally executed actions.")
+     public abstract int getCacheSizeForComputedFileDigests();
+   }
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/vfs/DigestUtils.java b/src/main/java/com/google/devtools/build/lib/vfs/DigestUtils.java
+index a5d3b359f0196c..70a3e058aba27d 100644
+--- a/src/main/java/com/google/devtools/build/lib/vfs/DigestUtils.java
++++ b/src/main/java/com/google/devtools/build/lib/vfs/DigestUtils.java
+@@ -128,6 +128,11 @@ public static void configureCache(long maximumSize) {
+     globalCache = maximumSize == 0 ? null : DigestCache.create(maximumSize);
+   }
+ 
++  /** Returns whether the cache is enabled. */
++  public static boolean isCacheEnabled() {
++    return globalCache != null;
++  }
++
+   /**
+    * Clears the cache contents without changing its size. No-op if the cache hasn't yet been
+    * initialized.
+diff --git a/src/test/java/com/google/devtools/build/lib/metrics/MetricsCollectorTest.java b/src/test/java/com/google/devtools/build/lib/metrics/MetricsCollectorTest.java
+index 5fed24b4861424..c088b7f6e4ec2a 100644
+--- a/src/test/java/com/google/devtools/build/lib/metrics/MetricsCollectorTest.java
++++ b/src/test/java/com/google/devtools/build/lib/metrics/MetricsCollectorTest.java
+@@ -462,9 +462,10 @@ public void buildGraphAndArtifactMetrics() throws Exception {
+                 .setTopLevelArtifacts(singleFileMetric)
+                 .build());
+ 
+-    // Change BUILD file back, but don't do a full build.
++    // Change the BUILD file without changing the action, but don't do a full build.
+     write(
+         "a/BUILD",
++        "# Comment.",
+         "genrule(name = 'a', srcs = ['//b:c', '//b:b'], outs = ['a.out'], cmd = 'cat $(SRCS) >"
+             + " $@')");
+     addOptions("--nobuild"); // this disables skymeld, because there is no execution phase
+diff --git a/src/test/java/com/google/devtools/build/lib/pkgcache/BuildFileModificationTest.java b/src/test/java/com/google/devtools/build/lib/pkgcache/BuildFileModificationTest.java
+index 1736e38979decb..509f9f9ffa813f 100644
+--- a/src/test/java/com/google/devtools/build/lib/pkgcache/BuildFileModificationTest.java
++++ b/src/test/java/com/google/devtools/build/lib/pkgcache/BuildFileModificationTest.java
+@@ -38,6 +38,7 @@
+ import com.google.devtools.build.lib.util.AbruptExitException;
+ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.FileSystem;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.ModifiedFileSet;
+@@ -50,6 +51,7 @@
+ import java.util.UUID;
+ import java.util.logging.Level;
+ import java.util.logging.Logger;
++import org.junit.After;
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+@@ -68,6 +70,16 @@ public final void disableLogging() {
+     Logger.getLogger("com.google.devtools").setLevel(Level.SEVERE);
+   }
+ 
++  @Before
++  public final void enableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 100);
++  }
++
++  @After
++  public final void disableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++  }
++
+   @Before
+   public final void initializeSkyframeExecutor() throws Exception {
+     AnalysisMock analysisMock = AnalysisMock.getAnalysisMockWithoutBuiltinModules();
+@@ -207,18 +219,45 @@ public void testLengthChangeDetected() throws Exception {
+   }
+ 
+   @Test
+-  public void testTouchedBuildFileCausesReloadAfterSync() throws Exception {
++  public void testTouchedBuildFileDoesNotCauseReload() throws Exception {
+     Path path = scratch.file("pkg/BUILD", "filegroup(name = 'foo')");
+-
+     Package oldPkg = getPackage("pkg");
+     // Change ctime to 1.
+     clock.advanceMillis(1);
+     path.setLastModifiedTimeNanos(1001);
+-    assertThat(getPackage("pkg")).isSameInstanceAs(oldPkg); // change not yet visible
++
++    invalidatePackages();
++
++    assertThat(getPackage("pkg")).isSameInstanceAs(oldPkg);
++  }
++
++  @Test
++  public void testTouchedBzlFileDoesNotCauseReload() throws Exception {
++    Path bzl = scratch.file("pkg/defs.bzl", "NAME = 'foo'");
++    scratch.file("pkg/BUILD", "load(':defs.bzl', 'NAME')", "filegroup(name = NAME)");
++    Package oldPkg = getPackage("pkg");
++    // Change ctime to 1.
++    clock.advanceMillis(1);
++    bzl.setLastModifiedTimeNanos(1001);
++
++    invalidatePackages();
++
++    assertThat(getPackage("pkg")).isSameInstanceAs(oldPkg);
++  }
++
++  @Test
++  public void testBzlFileCTimeChangeDetected() throws Exception {
++    Path bzl = scratch.file("pkg/defs.bzl", "NAME = 'foo'");
++    scratch.file("pkg/BUILD", "load(':defs.bzl', 'NAME')", "filegroup(name = NAME)");
++    Package oldPkg = getPackage("pkg");
++    // Note that the content has exactly the same length as before.
++    clock.advanceMillis(1);
++    FileSystemUtils.writeContentAsLatin1(bzl, "NAME = 'bar'");
+ 
+     invalidatePackages();
+ 
+     Package newPkg = getPackage("pkg");
+     assertThat(newPkg).isNotSameInstanceAs(oldPkg);
++    assertThat(newPkg.getTarget("bar")).isNotNull();
+   }
+ }
+diff --git a/src/test/java/com/google/devtools/build/lib/pkgcache/IncrementalLoadingTest.java b/src/test/java/com/google/devtools/build/lib/pkgcache/IncrementalLoadingTest.java
+index 06b2deecc9997c..7a7b9b1495fd7e 100644
+--- a/src/test/java/com/google/devtools/build/lib/pkgcache/IncrementalLoadingTest.java
++++ b/src/test/java/com/google/devtools/build/lib/pkgcache/IncrementalLoadingTest.java
+@@ -14,6 +14,7 @@
+ package com.google.devtools.build.lib.pkgcache;
+ 
+ import static com.google.common.truth.Truth.assertThat;
++import static java.util.concurrent.TimeUnit.MILLISECONDS;
+ import static org.junit.Assert.assertThrows;
+ 
+ import com.google.common.base.Joiner;
+@@ -57,6 +58,7 @@
+ import com.google.devtools.build.lib.util.AbruptExitException;
+ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.Dirent;
+ import com.google.devtools.build.lib.vfs.FileSystem;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+@@ -77,6 +79,7 @@
+ import java.util.Optional;
+ import java.util.UUID;
+ import javax.annotation.Nullable;
++import org.junit.After;
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+@@ -92,6 +95,16 @@ public class IncrementalLoadingTest {
+ 
+   private Path throwOnReaddir = null;
+ 
++  @Before
++  public final void enableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 100);
++  }
++
++  @After
++  public final void disableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++  }
++
+   @Before
+   public final void createTester() throws Exception {
+     ManualClock clock = new ManualClock();
+@@ -139,6 +152,30 @@ public void testModifyBuildFile() throws Exception {
+     assertThat(newTarget).isNotSameInstanceAs(oldTarget);
+   }
+ 
++  @Test
++  public void testTouchBuildFile() throws Exception {
++    tester.addFile("base/BUILD", "filegroup(name = 'hello', srcs = ['foo.txt'])");
++    tester.sync();
++    var oldTarget = tester.getTarget("//base:hello");
++
++    tester.touchFile("base/BUILD");
++    tester.sync();
++    assertThat(tester.getTarget("//base:hello")).isSameInstanceAs(oldTarget);
++  }
++
++  @Test
++  public void testTouchBzlFile() throws Exception {
++    tester.addFile("base/defs.bzl", "NAME = 'hello'");
++    tester.addFile(
++        "base/BUILD", "load(':defs.bzl', 'NAME')", "filegroup(name = NAME, srcs = ['foo.txt'])");
++    tester.sync();
++    var oldTarget = tester.getTarget("//base:hello");
++
++    tester.touchFile("base/defs.bzl");
++    tester.sync();
++    assertThat(tester.getTarget("//base:hello")).isSameInstanceAs(oldTarget);
++  }
++
+   @Test
+   public void testModifyNonBuildFile() throws Exception {
+     tester.addFile("base/BUILD", "filegroup(name = 'hello', srcs = ['foo.txt'])");
+@@ -574,6 +611,14 @@ void removeFile(String fileName) throws IOException {
+       changes.add(path);
+     }
+ 
++    void touchFile(String fileName) throws IOException {
++      Path path = workspace.getRelative(fileName);
++      Preconditions.checkState(path.exists());
++      clock.advanceMillis(1);
++      path.setLastModifiedTimeNanos(MILLISECONDS.toNanos(clock.currentTimeMillis()));
++      changes.add(path);
++    }
++
+     void modifyFile(String fileName, String... content) throws IOException {
+       Path path = workspace.getRelative(fileName);
+       Preconditions.checkState(path.exists());
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/BUILD b/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
+index b4abdf9cb020e7..0ed8b7405ed33e 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
+@@ -1505,6 +1505,7 @@ java_test(
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
+         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
++        "//src/test/java/com/google/devtools/build/lib/testutil",
+         "//src/test/java/com/google/devtools/build/lib/testutil:TestConstants",
+         "//third_party/java/guava:collect",
+         "//third_party/java/junit",
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/DirtinessCheckerUtilsTest.java b/src/test/java/com/google/devtools/build/lib/skyframe/DirtinessCheckerUtilsTest.java
+index 3808f71b342a68..18b76fda5e8b3d 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/DirtinessCheckerUtilsTest.java
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/DirtinessCheckerUtilsTest.java
+@@ -30,9 +30,13 @@
+ import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
+ import com.google.devtools.build.lib.skyframe.DirtinessCheckerUtils.UnionDirtinessChecker;
+ import com.google.devtools.build.lib.skyframe.ExternalFilesHelper.ExternalFileAction;
++import com.google.devtools.build.lib.skyframe.SkyValueDirtinessChecker.DirtyResult;
++import com.google.devtools.build.lib.testutil.ManualClock;
+ import com.google.devtools.build.lib.testutil.TestConstants;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Root;
+@@ -47,7 +51,9 @@
+ import java.io.IOException;
+ import java.util.EnumSet;
+ import java.util.concurrent.atomic.AtomicReference;
++import org.junit.After;
+ import org.junit.Assume;
++import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.mockito.Mockito;
+@@ -55,7 +61,8 @@
+ /** Tests for {@link DirtinessCheckerUtils}. */
+ @RunWith(TestParameterInjector.class)
+ public final class DirtinessCheckerUtilsTest {
+-  private final FileSystem fs = new InMemoryFileSystem(DigestHashFunction.SHA256);
++  private final ManualClock clock = new ManualClock();
++  private final FileSystem fs = new InMemoryFileSystem(clock, DigestHashFunction.SHA256);
+   private final Path pkgRoot = fs.getPath("/testroot");
+   private final Root srcRoot = Root.fromPath(pkgRoot);
+   private final Path outputBase = fs.getPath("/outputroot/user/outputBase");
+@@ -76,6 +83,16 @@ public final class DirtinessCheckerUtilsTest {
+           ExternalFileAction.DEPEND_ON_EXTERNAL_PKG_FOR_EXTERNAL_REPO_PATHS,
+           directories);
+ 
++  @Before
++  public final void enableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 100);
++  }
++
++  @After
++  public final void disableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++  }
++
+   @Test
+   public void missingDiffChecker_matchesInsideRoot() {
+     assertThat(
+@@ -158,6 +175,40 @@ public void skipsSyscallCacheForRepoFile_andDoesntReturnNewValue(
+     Mockito.verifyNoInteractions(mockCache);
+   }
+ 
++  @Test
++  public void externalChecker_touchedBzlFileInRepoNotDirty() throws Exception {
++    RootedPath rootedPath =
++        RootedPath.toRootedPath(
++            Root.fromPath(outputBase),
++            LabelConstants.EXTERNAL_REPOSITORY_LOCATION.getRelative("repo/defs.bzl"));
++    Path path = rootedPath.asPath();
++    path.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.writeContentAsLatin1(path, "X = 1");
++    var oldValue = FileStateValue.create(rootedPath, SyscallCache.NO_CACHE, /* tsgm= */ null);
++    assertThat(oldValue.getDigest()).isNotNull();
++    DirtinessCheckerUtils.ExternalDirtinessChecker underTest =
++        new DirtinessCheckerUtils.ExternalDirtinessChecker(
++            externalFilesHelper, EnumSet.of(ExternalFilesHelper.FileType.EXTERNAL_REPO));
++
++    // Touching the file updates its ctime, but not its contents.
++    clock.advanceMillis(1);
++    path.setLastModifiedTimeNanos(42);
++    assertThat(
++            underTest.check(
++                rootedPath, oldValue, /* oldMtsv= */ null, SyscallCache.NO_CACHE, /* tsgm= */ null))
++        .isEqualTo(DirtyResult.notDirty());
++    assertThat(underTest.getDirtyExternalRepos()).isEmpty();
++
++    // Changing the contents while keeping the size marks the file and its repo dirty.
++    clock.advanceMillis(1);
++    FileSystemUtils.writeContentAsLatin1(path, "X = 2");
++    assertThat(
++            underTest.check(
++                rootedPath, oldValue, /* oldMtsv= */ null, SyscallCache.NO_CACHE, /* tsgm= */ null))
++        .isEqualTo(DirtyResult.dirty());
++    assertThat(underTest.getDirtyExternalRepos()).hasSize(1);
++  }
++
+   @Test
+   public void externalDiffChecker_doesntMatchType() {
+     DirtinessCheckerUtils.ExternalDirtinessChecker underTest =
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/FileFunctionTest.java b/src/test/java/com/google/devtools/build/lib/skyframe/FileFunctionTest.java
+index 63058e9baf6743..1ad82324c5deb2 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/FileFunctionTest.java
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/FileFunctionTest.java
+@@ -61,6 +61,7 @@
+ import com.google.devtools.build.lib.util.Pair;
+ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.FileAccessException;
+ import com.google.devtools.build.lib.vfs.FileStateKey;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+@@ -99,6 +100,7 @@
+ import java.util.stream.Collectors;
+ import javax.annotation.Nullable;
+ import net.starlark.java.eval.StarlarkSemantics;
++import org.junit.After;
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+@@ -131,6 +133,16 @@ public final void createFsAndRoot() throws Exception {
+     createFsAndRoot(new CustomInMemoryFs(manualClock));
+   }
+ 
++  @Before
++  public final void enableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 100);
++  }
++
++  @After
++  public final void disableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++  }
++
+   private void createFsAndRoot(CustomInMemoryFs fs) throws IOException {
+     this.fs = fs;
+     pkgRoot = Root.fromPath(fs.getPath("/root"));
+@@ -611,6 +623,62 @@ public void testUnreadableFileWithNoFastDigest() throws Exception {
+     assertThat(valueForPath(p)).isEqualTo(value);
+   }
+ 
++  @Test
++  public void testLoadingPhaseFilesWithNoFastDigestHaveDigest() throws Exception {
++    fastDigest = false;
++    for (String name : ImmutableList.of("BUILD", "BUILD.bazel", "defs.bzl", "defs.scl")) {
++      Path p = file("pkg/" + name, "some contents");
++      FileValue value = valueForPath(p);
++      assertWithMessage(name).that(value.getDigest()).isEqualTo(p.getDigest());
++
++      // Touching the file changes its ctime, but not its value.
++      manualClock.advanceMillis(1);
++      p.setLastModifiedTimeNanos(42);
++      assertWithMessage(name).that(valueForPath(p)).isEqualTo(value);
++
++      // Changing the contents while keeping the size changes the value.
++      manualClock.advanceMillis(1);
++      FileSystemUtils.writeContentAsLatin1(p, "SOME CONTENTS");
++      assertWithMessage(name).that(valueForPath(p)).isNotEqualTo(value);
++    }
++  }
++
++  @Test
++  public void testOtherFilesWithNoFastDigestHaveNoDigest() throws Exception {
++    fastDigest = false;
++    Path p = file("pkg/BUILD.txt", "some contents");
++    FileValue value = valueForPath(p);
++    assertThat(value.getDigest()).isNull();
++
++    manualClock.advanceMillis(1);
++    p.setLastModifiedTimeNanos(42);
++    assertThat(valueForPath(p)).isNotEqualTo(value);
++  }
++
++  @Test
++  public void testUnreadableBuildFileWithNoFastDigest() throws Exception {
++    fastDigest = false;
++    Path p = file("pkg/BUILD", "some contents");
++    p.chmod(0);
++
++    FileValue value = valueForPath(p);
++    assertThat(value.exists()).isTrue();
++    assertThat(value.getDigest()).isNull();
++
++    manualClock.advanceMillis(1);
++    p.setLastModifiedTimeNanos(42);
++    assertThat(valueForPath(p)).isNotEqualTo(value);
++  }
++
++  @Test
++  public void testBuildFileWithNoFastDigestAndNoDigestCacheHasNoDigest() throws Exception {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++    fastDigest = false;
++    Path p = file("pkg/BUILD", "some contents");
++
++    assertThat(valueForPath(p).getDigest()).isNull();
++  }
++
+   @Test
+   public void testUnreadableFileWithFastDigest() throws Exception {
+     final byte[] expectedDigest = {1, 2, 3, 4};
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/FilesystemValueCheckerTest.java b/src/test/java/com/google/devtools/build/lib/skyframe/FilesystemValueCheckerTest.java
+index 3dfcc9cfe94196..87598353f17185 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/FilesystemValueCheckerTest.java
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/FilesystemValueCheckerTest.java
+@@ -64,6 +64,7 @@
+ import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
+ import com.google.devtools.build.lib.vfs.BatchStat;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.FileStateKey;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileStatusWithDigest;
+@@ -104,6 +105,7 @@
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.atomic.AtomicReference;
+ import javax.annotation.Nullable;
++import org.junit.After;
+ import org.junit.Before;
+ import org.junit.Ignore;
+ import org.junit.Test;
+@@ -273,6 +275,16 @@ BatchStat getBatchStat(FileSystem fileSystem) {
+     abstract BatchStat getBatchStat(FileSystem fileSystem);
+   }
+ 
++  @Before
++  public final void enableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 100);
++  }
++
++  @After
++  public final void disableDigestCache() {
++    DigestUtils.configureCache(/* maximumSize= */ 0);
++  }
++
+   @Before
+   public void setUp() throws Exception {
+     ImmutableMap.Builder<SkyFunctionName, SkyFunction> skyFunctions = ImmutableMap.builder();
+@@ -675,6 +687,49 @@ public void testExplicitFiles() throws Exception {
+     assertEmptyDiff(getDirtyFilesystemKeys(evaluator, checker));
+   }
+ 
++  @Test
++  public void testTouchedLoadingPhaseFilesNotDirty() throws Exception {
++    FilesystemValueChecker checker =
++        new FilesystemValueChecker(
++            /* tsgm= */ null,
++            SyscallCache.NO_CACHE,
++            XattrProviderOverrider.NO_OVERRIDE,
++            FSVC_THREADS_FOR_TEST);
++
++    var buildFile = fs.getPath("/pkg/BUILD");
++    var bzlFile = fs.getPath("/pkg/defs.bzl");
++    buildFile.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.writeContentAsLatin1(buildFile, "filegroup(name = 'foo')");
++    FileSystemUtils.writeContentAsLatin1(bzlFile, "X = 1");
++
++    RootedPath buildKey =
++        FileStateValue.key(RootedPath.toRootedPath(Root.absoluteRoot(fs), buildFile.asFragment()));
++    RootedPath bzlKey =
++        FileStateValue.key(RootedPath.toRootedPath(Root.absoluteRoot(fs), bzlFile.asFragment()));
++    var skyKeys = ImmutableList.<SkyKey>of(buildKey, bzlKey);
++    EvaluationResult<SkyValue> result = evaluator.evaluate(skyKeys, EVALUATION_OPTIONS);
++    assertThat(result.hasError()).isFalse();
++    assertThat(((FileStateValue) result.get(buildKey)).getDigest()).isNotNull();
++    assertThat(((FileStateValue) result.get(bzlKey)).getDigest()).isNotNull();
++    assertEmptyDiff(getDirtyFilesystemKeys(evaluator, checker));
++
++    // Touching the files updates their ctime and mtime, but not their contents.
++    fs.advanceClockMillis(1);
++    buildFile.setLastModifiedTimeNanos(42);
++    bzlFile.setLastModifiedTimeNanos(42);
++    assertEmptyDiff(getDirtyFilesystemKeys(evaluator, checker));
++
++    // Neither does rewriting the same contents.
++    fs.advanceClockMillis(1);
++    FileSystemUtils.writeContentAsLatin1(bzlFile, "X = 1");
++    assertEmptyDiff(getDirtyFilesystemKeys(evaluator, checker));
++
++    // Changing the contents while keeping the size does.
++    fs.advanceClockMillis(1);
++    FileSystemUtils.writeContentAsLatin1(buildFile, "filegroup(name = 'bar')");
++    assertDiffWithNewValues(getDirtyFilesystemKeys(evaluator, checker), buildKey);
++  }
++
+   @Test
+   public void testFileWithIOExceptionNotConsideredDirty() throws Exception {
+     Path path = fs.getPath("/testroot/foo");
+diff --git a/src/test/py/bazel/bzlmod/bazel_fetch_test.py b/src/test/py/bazel/bzlmod/bazel_fetch_test.py
+index d0789e2985bab7..20a8d3ad8c181b 100644
+--- a/src/test/py/bazel/bzlmod/bazel_fetch_test.py
++++ b/src/test/py/bazel/bzlmod/bazel_fetch_test.py
+@@ -378,6 +378,44 @@ def testForceFetchDoesNotCauseRefetchInNextBuild(self):
+     )
+     self.assertIn('JUST FETCHED', ''.join(stderr))
+ 
++  def testForceFetchWithSameContentsDoesNotReloadPackages(self):
++    self.ScratchFile(
++        'MODULE.bazel',
++        [
++            'ext = use_extension("extension.bzl", "ext")',
++            'use_repo(ext, "hello")',
++        ],
++    )
++    self.ScratchFile('BUILD')
++    self.ScratchFile(
++        'extension.bzl',
++        [
++            'def impl(ctx):',
++            '    print("JUST FETCHED")',
++            '    ctx.file("defs.bzl", "NAME = \'lala\'")',
++            '    ctx.file(',
++            '        "BUILD",',
++            "        \"load(':defs.bzl', 'NAME')\\nfilegroup(name = NAME)\",",
++            '    )',
++            'repo_rule = repository_rule(implementation=impl)',
++            '',
++            'def _ext_impl(ctx):',
++            '    repo_rule(name="hello")',
++            'ext = module_extension(implementation=_ext_impl)',
++        ],
++    )
++    self.RunBazel(['build', '--nobuild', '@hello//:lala'])
++
++    _, _, stderr = self.RunBazel(['fetch', '--repo=@hello', '--force'])
++    self.assertIn('JUST FETCHED', ''.join(stderr))
++
++    _, _, stderr = self.RunBazel(['build', '--nobuild', '@hello//:lala'])
++    self.assertIn(
++        'Analyzed target @@+ext+hello//:lala (0 packages loaded, 0 targets'
++        ' configured).',
++        '\n'.join(stderr),
++    )
++
+   def testForceFetchWithRepoCache(self):
+     # The test harness disables the repo contents cache, which this test is
+     # about. Use a private one outside of the workspace.
+diff --git a/src/test/py/bazel/bzlmod/bazel_module_test.py b/src/test/py/bazel/bzlmod/bazel_module_test.py
+index 42c1db5224559e..1f8a640884b11b 100644
+--- a/src/test/py/bazel/bzlmod/bazel_module_test.py
++++ b/src/test/py/bazel/bzlmod/bazel_module_test.py
+@@ -1580,6 +1580,143 @@ def testReverseDependencyDirection(self):
+     self.ScratchFile('bar_deps.txt', ['@foo//:output.txt'])
+     self.RunBazel(['build', repo_contents_cache, '@foo//:output.txt'])
+ 
++  def testRefetchedRepoOnlyReloadsChangedPackages(self):
++    self.ScratchFile(
++        'BUILD', ['filegroup(name = "all", srcs = ["@my_repo//:all"])']
++    )
++    self.ScratchFile(
++        'repo.bzl',
++        [
++            'def _impl(ctx):',
++            '    print("JUST FETCHED")',
++            (
++                '    ctx.file("REPO.bazel", "repo(default_visibility ='
++                " ['//visibility:public'])\")"
++            ),
++            '    ctx.file("defs.bzl", "NAME = \'lib\'")',
++            (
++                '    ctx.file("BUILD", "filegroup(name = \'all\', srcs ='
++                " ['//a:lib', '//b:lib'])\")"
++            ),
++            (
++                "    content = \"load('//:defs.bzl', 'NAME')\\nfilegroup(name ="
++                ' NAME)\\n"'
++            ),
++            (
++                '    ctx.file("a/BUILD", "# " + ctx.attr.comment + "\\n" +'
++                ' content)'
++            ),
++            '    ctx.file("b/BUILD", content)',
++            'my_repo = repository_rule(',
++            '    _impl,',
++            '    attrs = {"unused": attr.string(), "comment": attr.string()},',
++            ')',
++        ],
++    )
++
++    def write_module_file(unused, comment):
++      self.ScratchFile(
++          'MODULE.bazel',
++          [
++              'my_repo = use_repo_rule("//:repo.bzl", "my_repo")',
++              'my_repo(name = "my_repo", unused = "%s", comment = "%s")'
++              % (unused, comment),
++          ],
++      )
++
++    write_module_file(unused='1', comment='1')
++    self.RunBazel(['build', '--nobuild', '//:all'])
++
++    # The repo is fetched again, but its files have the same contents.
++    write_module_file(unused='2', comment='1')
++    _, _, stderr = self.RunBazel(['build', '--nobuild', '//:all'])
++    stderr = '\n'.join(stderr)
++    self.assertIn('JUST FETCHED', stderr)
++    self.assertIn(
++        'Analyzed target //:all (0 packages loaded, 0 targets configured).',
++        stderr,
++    )
++
++    # The repo is fetched again and a single BUILD file has new contents.
++    write_module_file(unused='2', comment='2')
++    _, _, stderr = self.RunBazel(['build', '--nobuild', '//:all'])
++    stderr = '\n'.join(stderr)
++    self.assertIn('JUST FETCHED', stderr)
++    self.assertIn(
++        'Analyzed target //:all (1 packages loaded, 3 targets configured).',
++        stderr,
++    )
++
++  def testReevaluatedModuleExtensionOnlyReloadsChangedPackages(self):
++    self.ScratchFile(
++        'BUILD', ['filegroup(name = "all", srcs = ["@hub//a", "@hub//b"])']
++    )
++    ext_bzl = [
++        'def _hub_impl(ctx):',
++        '    print("JUST FETCHED")',
++        (
++            '    ctx.file("REPO.bazel", "repo(default_visibility ='
++            " ['//visibility:public'])\")"
++        ),
++        '    ctx.file("BUILD")',
++        '    for package in ctx.attr.packages:',
++        (
++            '        ctx.file(package + "/BUILD", "filegroup(name = \'%s\')" %'
++            ' package)'
++        ),
++        (
++            '_hub = repository_rule(_hub_impl, attrs = {"packages":'
++            ' attr.string_list()})'
++        ),
++        'def _ext_impl(ctx):',
++        '    print("JUST EVALUATED")',
++        '    _hub(',
++        '        name = "hub",',
++        (
++            '        packages = [t.name for m in ctx.modules for t in'
++            ' m.tags.package],'
++        ),
++        '    )',
++        'ext = module_extension(',
++        '    _ext_impl,',
++        (
++            '    tag_classes = {"package": tag_class(attrs = {"name":'
++            ' attr.string()})},'
++        ),
++        ')',
++    ]
++    self.ScratchFile('ext.bzl', ext_bzl)
++    module_file = [
++        'ext = use_extension("//:ext.bzl", "ext")',
++        'use_repo(ext, "hub")',
++        'ext.package(name = "a")',
++        'ext.package(name = "b")',
++    ]
++    self.ScratchFile('MODULE.bazel', module_file)
++    self.RunBazel(['build', '--nobuild', '//:all'])
++
++    # The hub repo gains a package, which leaves the existing ones untouched.
++    self.ScratchFile('MODULE.bazel', module_file + ['ext.package(name = "c")'])
++    _, _, stderr = self.RunBazel(['build', '--nobuild', '//:all'])
++    stderr = '\n'.join(stderr)
++    self.assertIn('JUST EVALUATED', stderr)
++    self.assertIn('JUST FETCHED', stderr)
++    self.assertIn(
++        'Analyzed target //:all (0 packages loaded, 0 targets configured).',
++        stderr,
++    )
++
++    # An update of the extension doesn't change what the hub repo contains.
++    self.ScratchFile('ext.bzl', ['# A comment.'] + ext_bzl)
++    _, _, stderr = self.RunBazel(['build', '--nobuild', '//:all'])
++    stderr = '\n'.join(stderr)
++    self.assertIn('JUST EVALUATED', stderr)
++    self.assertIn('JUST FETCHED', stderr)
++    self.assertIn(
++        'Analyzed target //:all (0 packages loaded, 0 targets configured).',
++        stderr,
++    )
++
+ 
+ if __name__ == '__main__':
+   absltest.main()
+diff --git a/src/test/shell/bazel/execution_phase_tests.sh b/src/test/shell/bazel/execution_phase_tests.sh
+index c43d93e8564259..f01e3cc0308523 100755
+--- a/src/test/shell/bazel/execution_phase_tests.sh
++++ b/src/test/shell/bazel/execution_phase_tests.sh
+@@ -125,16 +125,15 @@ EOF
+   assert_cache_stats "miss count" 1  # volatile-status.txt
+ 
+   # Change the size of the cache and retry the same build.  We expect no hits
+-  # because resizing the cache invalidates all of its contents.
++  # because resizing the cache invalidates all of its contents.  The number of
++  # misses includes the BUILD and .bzl files of implicit dependencies.
+   bazel build --cache_computed_file_digests=100 $pkg/package:bar \
+       >>"${TEST_log}" 2>&1 || fail "Should build"
+   assert_cache_stats "hit count" 0
+-  assert_cache_stats "miss count" 4  # {stable,volatile}-status* {foo,bar}.out
+ 
+   # Run a non-build command, which should not interfere with the cache.
+   bazel info >>"${TEST_log}" 2>&1 || fail "Should run"
+   assert_cache_stats "hit count" 0  # Same as previous command; unmodified.
+-  assert_cache_stats "miss count" 4  # Same as previous command; unmodified.
+ 
+   # Rebuild without changes one more time with the new size of the cache to
+   # ensure the cache is not reset across runs with the flag override.

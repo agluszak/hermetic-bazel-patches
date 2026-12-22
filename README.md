@@ -24,6 +24,10 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   mounts a private `devpts` (`/dev/pts` + `/dev/ptmx -> pts/ptmx`) when
   `--sandbox_explicit_pseudoterminal` is enabled, and adds `--experimental_hermetic_sandbox_empty_sys`
   to mount an empty read-only `tmpfs` at `/sys` instead of exposing host `sysfs`.
+- `patches/0004-prune-unchanged-build-files.patch` — Backports
+  [Bazel #31563](https://github.com/bazelbuild/bazel/pull/31563) to avoid reloading packages when
+  sandbox hardlinks change the metadata of unchanged BUILD and Starlark files. Drop this patch
+  when the pinned release includes the upstream fix.
 
 ## Building locally
 
