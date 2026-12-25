@@ -321,21 +321,23 @@ index b619372..0263afa 100644
  
      Map<ToolchainTypeInfo, Label> toolchains =
 diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
-index ecc90f7..8f8db39 100644
+index ecc90f7..d805bf9 100644
 --- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
 +++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
-@@ -414,6 +414,17 @@ public class RemoteExecutionService {
+@@ -414,6 +414,19 @@ public class RemoteExecutionService {
            CacheSalt.ScrubSalt.newBuilder().setSalt(spawnScrubber.getSalt()).build());
      }
  
 +    if (spawn.getExecutionPlatform() != null) {
 +      var properties = spawn.getExecutionPlatform().execProperties();
-+      String rootDigest = properties.get("sandbox.hermetic_root_digest");
-+      if (rootDigest != null) {
++      String rootDigest = properties.getOrDefault("sandbox.hermetic_root_digest", "");
++      String rootRepo = properties.getOrDefault("sandbox.hermetic_root_repo", "");
++      String mounts = properties.getOrDefault("sandbox.hermetic_mounts", "");
++      // Without a root, the sandbox ignores the mounts. A digest in "container-image" is part of
++      // the REAPI Platform already.
++      if (!rootDigest.isEmpty() || (!rootRepo.isEmpty() && !mounts.isEmpty())) {
 +        saltBuilder.setHermeticRoot(
-+            CacheSalt.HermeticRoot.newBuilder()
-+                .setDigest(rootDigest)
-+                .setMounts(properties.getOrDefault("sandbox.hermetic_mounts", "")));
++            CacheSalt.HermeticRoot.newBuilder().setDigest(rootDigest).setMounts(mounts));
 +      }
 +    }
 +
@@ -361,3 +363,60 @@ index 9eb5002..79e1c7f 100644
 +  // worker would match them.
 +  HermeticRoot hermetic_root = 4;
  }
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+index e1fe8d5..5db6315 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+@@ -498,6 +498,52 @@ public class RemoteExecutionServiceTest {
+     assertThat(remoteAction.getAction().getSalt()).isEqualTo(expected.toByteString());
+   }
+ 
++  @Test
++  public void buildRemoteAction_generateActionSalt_hermeticRoot() throws Exception {
++    var mounts = CacheSalt.HermeticRoot.newBuilder().setMounts("usr:/usr");
++    assertThat(
++            hermeticRootSalt(
++                ImmutableMap.of(
++                    "sandbox.hermetic_root_repo", "root",
++                    "sandbox.hermetic_root_digest", "abc",
++                    "sandbox.hermetic_mounts", "usr:/usr")))
++        .isEqualTo(mounts.clone().setDigest("abc").build());
++    assertThat(
++            hermeticRootSalt(
++                ImmutableMap.of(
++                    "sandbox.hermetic_root_repo", "root",
++                    "container-image", "docker://example.invalid/root@sha256:abc",
++                    "sandbox.hermetic_mounts", "usr:/usr")))
++        .isEqualTo(mounts.build());
++  }
++
++  @Test
++  public void buildRemoteAction_generateActionSalt_noHermeticRoot() throws Exception {
++    // Like the sandbox, the salt treats an empty digest as missing, and ignores mounts of no root.
++    assertThat(
++            hermeticRootSalt(
++                ImmutableMap.of(
++                    "sandbox.hermetic_root_repo", "root", "sandbox.hermetic_root_digest", "")))
++        .isNull();
++    assertThat(hermeticRootSalt(ImmutableMap.of("sandbox.hermetic_mounts", "usr:/usr"))).isNull();
++  }
++
++  /** Returns the hermetic root in the salt of a spawn on a platform with these properties. */
++  @Nullable
++  private CacheSalt.HermeticRoot hermeticRootSalt(ImmutableMap<String, String> execProperties)
++      throws Exception {
++    Spawn spawn =
++        new SpawnBuilder("dummy")
++            .withPlatform(PlatformInfo.builder().setExecProperties(execProperties).build())
++            .build();
++    var remoteAction =
++        newRemoteExecutionService().buildRemoteAction(spawn, newSpawnExecutionContext(spawn));
++    var salt =
++        CacheSalt.parseFrom(
++            remoteAction.getAction().getSalt(), ExtensionRegistry.getEmptyRegistry());
++    return salt.hasHermeticRoot() ? salt.getHermeticRoot() : null;
++  }
++
+   @Test
+   public void buildRemoteAction_goldenTest(@TestParameter({"1", "2", "3"}) int seed)
+       throws Exception {
