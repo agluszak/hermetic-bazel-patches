@@ -34,6 +34,12 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
 - `patches/0005-repository-files.patch` — Lets repository rules create files exactly as a package has them, without
   programs of the host: `repository_ctx.symlink(target, link, resolve = False)` keeps a relative or dangling target,
   `chmod(path, mode)` ignores the umask, and `sha256(content)` returns the digest of a string.
+- `patches/0006-prefetch-tree-symlinks.patch` — Resolves internal file and directory symlinks below
+  a `TreeArtifact` root inside `AbstractActionInputPrefetcher` before keying downloads and writing
+  materialized files. Without this, lazily prefetching a disk-cached `TreeArtifact` with internal
+  symlinks overwrites symlinks on disk with regular files and races `setContentsProxy()` on shared
+  metadata, triggering spurious `"input dependency ... was modified during execution"` failures in
+  hermetic Linux sandboxes.
 
 ## Building locally
 
@@ -66,6 +72,9 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
   invalidation when the platform digest changes, and `container-image` `@sha256:` digest extraction
 - Relative dangling links, permissions and digests in repository rules
 - Disk cache hits with the same root, and none after only `sandbox.hermetic_root_digest` changes
+- Lazily prefetching a disk-cached `TreeArtifact` containing internal file and directory symlinks
+  into a hermetic Linux sandbox without overwriting symlinks or triggering false concurrent
+  modification failures
 - Hermetic `--experimental_hermetic_sandbox_empty_sys` (empty read-only `/sys`) and
   `--sandbox_explicit_pseudoterminal` (working private `devpts` / `pty.openpty()`)
 - Remote execution against a pinned local NativeLink worker inside a private network namespace

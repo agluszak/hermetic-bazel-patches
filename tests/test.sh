@@ -77,6 +77,15 @@ root_a=$(echo "$work"/output/external/*fake_root_a)
 test "$(readlink "$root_a/etc/dangling")" = ../missing
 test "$(stat -c %a "$root_a/etc/root_marker")" = 640
 
+# Verify disk-cached TreeArtifacts with internal file and directory symlinks prefetch cleanly into
+# a hermetic sandbox without overwriting symlinks or failing concurrent modification checks.
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:symlinked_tree
+"${bazel[@]}" clean
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root --define=salt=2 //:symlinked_tree 2>&1 | tee "$work/symlink_hit"
+grep -F '1 disk cache hit' "$work/symlink_hit"
+test "$(readlink bazel-bin/symlinked_tree_tree/po/zh_CN.po)" = zh_Hans.po
+test "$(readlink bazel-bin/symlinked_tree_tree/.claude/skills)" = ../.agents/skills
+
 # Verify hermetic /sys empty tmpfs and private /dev/pts pseudoterminals.
 "${bazel[@]}" test "${sandbox[@]}" --experimental_hermetic_sandbox_empty_sys \
     --sandbox_explicit_pseudoterminal --test_output=errors //:hardening

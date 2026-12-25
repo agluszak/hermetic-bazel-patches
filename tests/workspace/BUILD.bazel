@@ -1,4 +1,4 @@
-load(":fixture.bzl", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "union_action", "union_binary", "union_test")
+load(":fixture.bzl", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "symlinked_tree", "union_action", "union_binary", "union_test")
 
 union_test(name = "merged")
 
@@ -81,3 +81,5 @@ platform(
 marker_reader(name = "read_marker")
 
 hardening_test(name = "hardening")
+
+symlinked_tree(name = "symlinked_tree")

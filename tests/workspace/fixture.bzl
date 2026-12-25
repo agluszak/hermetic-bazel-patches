@@ -171,3 +171,41 @@ union_action = rule(
     doc = "Runs a tool with a union, which must be read-only although the action can write next to it.",
     attrs = {"tool": attr.label(executable = True, cfg = "exec")},
 )
+
+def _symlinked_tree_impl(ctx):
+    tree = ctx.actions.declare_directory(ctx.label.name + "_tree")
+    ctx.actions.run_shell(
+        outputs = [tree],
+        arguments = [tree.path],
+        command = """
+set -eu
+mkdir -p "$1/po" "$1/.agents/skills/tool" "$1/.claude" "$1/pad"
+printf 'hello' > "$1/po/zh_Hans.po"
+ln -s zh_Hans.po "$1/po/zh_CN.po"
+printf 'decode' > "$1/.agents/skills/tool/decode.mjs"
+ln -s ../.agents/skills "$1/.claude/skills"
+for i in $(seq 1 40); do printf '%s' "$i" > "$1/pad/f$i.txt"; done
+""",
+        mnemonic = "MakeSymlinkedTree",
+    )
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        inputs = [tree],
+        outputs = [out],
+        arguments = [tree.path, out.path, ctx.var.get("salt", "1")],
+        command = """
+set -eu
+test "$(cat "$1/po/zh_CN.po")" = "hello"
+test "$(cat "$1/po/zh_Hans.po")" = "hello"
+test "$(cat "$1/.claude/skills/tool/decode.mjs")" = "decode"
+test "$(cat "$1/.agents/skills/tool/decode.mjs")" = "decode"
+printf '%s' "$3" > "$2"
+""",
+        mnemonic = "ReadSymlinkedTree",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+symlinked_tree = rule(
+    implementation = _symlinked_tree_impl,
+    doc = "Exercises prefetching a disk-cached TreeArtifact with internal file and directory symlinks.",
+)
