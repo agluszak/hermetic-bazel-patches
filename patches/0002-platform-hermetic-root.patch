@@ -320,3 +320,44 @@ index b619372..0263afa 100644
      builder.setTargetPlatform(platforms.get(platformKeys.targetPlatformKey()));
  
      Map<ToolchainTypeInfo, Label> toolchains =
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+index ecc90f7..8f8db39 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+@@ -414,6 +414,17 @@ public class RemoteExecutionService {
+           CacheSalt.ScrubSalt.newBuilder().setSalt(spawnScrubber.getSalt()).build());
+     }
+ 
++    if (spawn.getExecutionPlatform() != null) {
++      var properties = spawn.getExecutionPlatform().execProperties();
++      String rootDigest = properties.get("sandbox.hermetic_root_digest");
++      if (rootDigest != null) {
++        saltBuilder.setHermeticRoot(
++            CacheSalt.HermeticRoot.newBuilder()
++                .setDigest(rootDigest)
++                .setMounts(properties.getOrDefault("sandbox.hermetic_mounts", "")));
++      }
++    }
++
+     return saltBuilder.build().toByteString();
+   }
+ 
+diff --git a/src/main/protobuf/cache_salt.proto b/src/main/protobuf/cache_salt.proto
+index 9eb5002..79e1c7f 100644
+--- a/src/main/protobuf/cache_salt.proto
++++ b/src/main/protobuf/cache_salt.proto
+@@ -40,4 +40,14 @@ message CacheSalt {
+   // Ensures that a scrubbed spawn can never collide with a non-scrubbed one.
+   // See the documentation for the --experimental_remote_scrubbing_config flag.
+   ScrubSalt scrub_salt = 3;
++
++  message HermeticRoot {
++    string digest = 1;
++    string mounts = 2;
++  }
++
++  // The root that the local sandbox mounts for the execution platform. Its
++  // "sandbox.*" properties are not part of the REAPI Platform, since no remote
++  // worker would match them.
++  HermeticRoot hermetic_root = 4;
+ }

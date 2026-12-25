@@ -58,6 +58,14 @@ platform(
     },
 )
 
+platform(
+    name = "exec_root_b",
+    exec_properties = {
+        "sandbox.hermetic_root_repo": repo_name("@fake_root_b//:BUILD.bazel"),
+        "sandbox.hermetic_root_digest": "digest-B",
+    },
+)
+
 marker_reader(name = "read_marker")
 
 hardening_test(name = "hardening")

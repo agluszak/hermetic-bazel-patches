@@ -51,6 +51,14 @@ if "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_
     exit 1
 fi
 grep -F 'Hermetic root digest mismatch' "$work/bad_digest" || { cat "$work/bad_digest"; exit 1; }
+# Another root must not return results of this one from the disk cache, whose key has no sandbox.* properties.
+disk=("${plat_sandbox[@]}" --disk_cache="$work/disk")
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:read_marker
+"${bazel[@]}" clean
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:read_marker 2>&1 | tee "$work/disk_hit"
+grep -F '1 disk cache hit' "$work/disk_hit"
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root_b //:read_marker
+test "$(cat bazel-bin/read_marker.out)" = "root-B" || { echo "Got the result of another root" >&2; exit 1; }
 # Update the same platform label to root-B using container-image @sha256: digest extraction.
 sed -i '/name = "exec_root"/,/^)/ {
     s|@fake_root_a//:BUILD.bazel|@fake_root_b//:BUILD.bazel|

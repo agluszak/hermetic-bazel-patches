@@ -19,7 +19,8 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   `ToolchainResolutionFunction` auto-fetches `sandbox.hermetic_root_repo` through Skyframe for the
   selected execution platform so no bootstrap fetch is needed; `PlatformUtils` strips `sandbox.*` keys from the REAPI `Platform` proto while
   `PlatformInfo` keeps them in local action keys, binding the mounted filesystem to every action
-  key including actions with explicit environments.
+  key including actions with explicit environments. `RemoteExecutionService` puts the digest and the
+  mounts into the salt of the disk and remote cache keys, so another root never returns results of this one.
 - `patches/0003-hermetic-sandbox-hardening.patch` — Hardens `linux-sandbox` in hermetic mode:
   mounts a private `devpts` (`/dev/pts` + `/dev/ptmx -> pts/ptmx`) when
   `--sandbox_explicit_pseudoterminal` is enabled, and adds `--experimental_hermetic_sandbox_empty_sys`
@@ -57,6 +58,7 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
 - Platform-driven hermetic root mounts (auto-fetched via Skyframe with no CLI `/usr`/`/etc` mount
   flags or manual `bazel fetch`), digest mismatch rejection, explicit-environment action cache
   invalidation when the platform digest changes, and `container-image` `@sha256:` digest extraction
+- Disk cache hits with the same root, and none after only `sandbox.hermetic_root_digest` changes
 - Hermetic `--experimental_hermetic_sandbox_empty_sys` (empty read-only `/sys`) and
   `--sandbox_explicit_pseudoterminal` (working private `devpts` / `pty.openpty()`)
 - Remote execution against a pinned local NativeLink worker inside a private network namespace
