@@ -12,6 +12,8 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   preserves declared symlinks and empty directories; and feeds the same execution mapping to local
   hermetic sandboxes (`HardlinkedSandboxedSpawn`), `bazel run` (`RunfilesTreeUpdater`), and remote
   execution (`MerkleTreeComputer`).
+  Tools get the merged tree too. Two layers must not have the same path, even with equal contents. Links belong
+  in layers as declared symlinks: inside a tree artifact, Bazel follows them and rejects dangling ones.
 - `patches/0002-platform-hermetic-root.patch` — Lets an execution `platform()` drive local hermetic
   sandbox mounts and verify the on-disk root digest via `exec_properties`
   (`sandbox.hermetic_root_repo`, `sandbox.hermetic_root_digest` or `container-image`'s
@@ -54,6 +56,7 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
 - Merged tree artifacts, empty directories, regular files, and declared symlinks under both
   `bazel test` (hermetic Linux sandbox) and `bazel run` (`--build_runfile_links` and
   `--nobuild_runfile_links`)
+- Read-only merged trees, also without any file, for tools of build actions with and without path mapping
 - Build-time and `bazel run` failure on tree, file, symlink-prefix, and shadowed-layer conflicts
 - Platform-driven hermetic root mounts (auto-fetched via Skyframe with no CLI `/usr`/`/etc` mount
   flags or manual `bazel fetch`), digest mismatch rejection, explicit-environment action cache

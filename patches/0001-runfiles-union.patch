@@ -336,7 +336,7 @@ index 8e55ea6..428d7bc 100644
  
    @Nullable
 diff --git a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
-index 8a687d7..618617f 100644
+index 8a687d7..52bc6bd 100644
 --- a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
 +++ b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
 @@ -54,6 +54,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -351,11 +351,11 @@ index 8a687d7..618617f 100644
       */
      @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
  
-+    private final List<SymlinkEntry> unionLayers;
++    private final boolean enableUnion;
      private final boolean buildRunfileLinks;
      private final RunfileSymlinksMode runfileSymlinksMode;
  
-@@ -129,9 +131,16 @@ public final class RunfilesSupport {
+@@ -129,9 +131,11 @@ public final class RunfilesSupport {
          @Nullable ArtifactRoot originatingTargetRoot,
          boolean buildRunfileLinks,
          boolean cacheMapping,
@@ -363,16 +363,11 @@ index 8a687d7..618617f 100644
          RunfileSymlinksMode runfileSymlinksMode) {
        this.execPath = execPath;
        this.runfiles = runfiles;
-+      this.unionLayers =
-+          enableUnion
-+              ? runfiles.getRootSymlinks().toList().stream()
-+                  .filter(entry -> entry.getPath().startsWith(UNION_LAYERS))
-+                  .toList()
-+              : List.of();
++      this.enableUnion = enableUnion;
        this.repoMappingManifest = repoMappingManifest;
        this.originatingTargetRoot = originatingTargetRoot;
        this.buildRunfileLinks = buildRunfileLinks;
-@@ -148,6 +157,7 @@ public final class RunfilesSupport {
+@@ -148,6 +152,7 @@ public final class RunfilesSupport {
            /* originatingTargetRoot= */ null,
            /* buildRunfileLinks= */ false,
            /* cacheMapping= */ false,
@@ -380,7 +375,7 @@ index 8a687d7..618617f 100644
            RunfileSymlinksMode.CREATE);
      }
  
-@@ -160,9 +170,15 @@ public final class RunfilesSupport {
+@@ -160,9 +165,20 @@ public final class RunfilesSupport {
            /* originatingTargetRoot= */ null,
            /* buildRunfileLinks= */ false,
            cacheMapping,
@@ -390,7 +385,12 @@ index 8a687d7..618617f 100644
  
 +    @Override
 +    public List<SymlinkEntry> getUnionLayers() {
-+      return unionLayers;
++      // Not stored, because that would flatten the nested set for every target that is analyzed.
++      return enableUnion
++          ? runfiles.getRootSymlinks().toList().stream()
++              .filter(entry -> entry.getPath().startsWith(UNION_LAYERS))
++              .toList()
++          : List.of();
 +    }
 +
      @Override
@@ -400,7 +400,7 @@ index 8a687d7..618617f 100644
      @Override
      public void fingerprint(
          ActionKeyContext actionKeyContext, Fingerprint fp, boolean digestAbsolutePaths) {
-+      if (!unionLayers.isEmpty()) {
++      if (!getUnionLayers().isEmpty()) {
 +        fp.addString("bazel-runfiles-union-v1");
 +      }
        runfiles.fingerprint(actionKeyContext, fp, digestAbsolutePaths, originatingTargetRoot);
@@ -611,7 +611,7 @@ index d6c00f9..9dca942 100644
      String relativeRunfilePath;
      try (BufferedReader reader =
 diff --git a/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java b/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
-index f224bb6..2687eea 100644
+index f224bb6..c0bfaa6 100644
 --- a/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
 +++ b/src/main/java/com/google/devtools/build/lib/exec/SpawnInputExpander.java
 @@ -170,12 +170,15 @@ public final class SpawnInputExpander {
@@ -636,6 +636,16 @@ index f224bb6..2687eea 100644
          case Artifact fileset when fileset.isFileset() ->
              addFilesetManifest(
                  fileset.getExecPath(),
+@@ -208,7 +211,8 @@ public final class SpawnInputExpander {
+     return inputMap;
+   }
+ 
+-  private static PathFragment mapForRunfiles(
++  /** Returns where path mapping puts a file of a runfiles tree. */
++  public static PathFragment mapForRunfiles(
+       PathMapper pathMapper, PathFragment runfilesDir, PathFragment execPath) {
+     if (pathMapper.isNoop()) {
+       return execPath;
 diff --git a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java b/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java
 index 63a962f..634d39e 100644
 --- a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java
@@ -710,10 +720,10 @@ index d25b334..744aec3 100644
          Map.Entry::getValue,
          isTool,
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
-index 80edc71..ea401ff 100644
+index 80edc71..e279a50 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/BUILD
-@@ -225,6 +225,7 @@ java_library(
+@@ -225,10 +225,12 @@ java_library(
          "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
          "//src/main/java/com/google/devtools/build/lib/actions:execution_requirements",
          "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
@@ -721,6 +731,11 @@ index 80edc71..ea401ff 100644
          "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
          "//src/main/java/com/google/devtools/build/lib/events",
          "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
+         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
++        "//src/main/java/com/google/devtools/build/lib/exec:spawn_input_expander",
+         "//src/main/java/com/google/devtools/build/lib/exec:spawn_runner",
+         "//src/main/java/com/google/devtools/build/lib/exec:tree_deleter",
+         "//src/main/java/com/google/devtools/build/lib/exec/local",
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java b/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java
 index a5a24de..ace6c5b 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/HardlinkedSandboxedSpawn.java
@@ -813,10 +828,10 @@ index a5a24de..ace6c5b 100644
    protected void copyFile(Path source, Path target) throws IOException {
      hardLinkRecursive(source, target);
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
-index 6221bbd..f43e024 100644
+index 6221bbd..7359d59 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
-@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.actions.ExecException;
+@@ -33,10 +33,12 @@ import com.google.devtools.build.lib.actions.ExecException;
  import com.google.devtools.build.lib.actions.ExecutionRequirements;
  import com.google.devtools.build.lib.actions.FileArtifactValue;
  import com.google.devtools.build.lib.actions.FileContentsProxy;
@@ -824,7 +839,12 @@ index 6221bbd..f43e024 100644
  import com.google.devtools.build.lib.actions.Spawn;
  import com.google.devtools.build.lib.actions.Spawns;
  import com.google.devtools.build.lib.actions.UserExecException;
-@@ -348,7 +349,17 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+ import com.google.devtools.build.lib.actions.VirtualActionInput;
++import com.google.devtools.build.lib.exec.SpawnInputExpander;
+ import com.google.devtools.build.lib.exec.TreeDeleter;
+ import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
+ import com.google.devtools.build.lib.exec.local.LocalExecutionOptions;
+@@ -348,7 +350,21 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
      commandLineBuilder.setStatisticsPath(statisticsPath);
      if (sandboxOptions.getUseHermetic()) {
        commandLineBuilder.setHermeticSandboxPath(sandboxPath);
@@ -833,7 +853,11 @@ index 6221bbd..f43e024 100644
 +      if (metadataProvider != null && metadataProvider.getRunfilesTrees() != null) {
 +        for (var tree : metadataProvider.getRunfilesTrees()) {
 +          if (!tree.getUnionLayers().isEmpty()) {
-+            unionRoots.add(tree.getExecPath().getRelative(RunfilesTree.UNION_ROOT));
++            unionRoots.add(
++                SpawnInputExpander.mapForRunfiles(
++                    spawn.getPathMapper(),
++                    tree.getExecPath(),
++                    tree.getExecPath().getRelative(RunfilesTree.UNION_ROOT)));
 +          }
 +        }
 +      }
@@ -842,3 +866,15 @@ index 6221bbd..f43e024 100644
            sandboxPath,
            sandboxExecRoot,
            commandLineBuilder.buildForCommand(spawn.getArguments()),
+diff --git a/src/main/starlark/builtins_bzl/common/builtin_exec_platforms.bzl b/src/main/starlark/builtins_bzl/common/builtin_exec_platforms.bzl
+index 52c24a5..884bcd9 100644
+--- a/src/main/starlark/builtins_bzl/common/builtin_exec_platforms.bzl
++++ b/src/main/starlark/builtins_bzl/common/builtin_exec_platforms.bzl
+@@ -232,6 +232,7 @@ bazel_fragments["CoreOptions"] = fragment(
+         "//command_line_option:experimental_writable_outputs",
+         "//command_line_option:build_runfile_manifests",
+         "//command_line_option:build_runfile_links",
++        "//command_line_option:experimental_runfiles_union",
+         "//command_line_option:experimental_remotable_source_manifests",
+         "//command_line_option:incompatible_always_include_files_in_data",
+         "//command_line_option:check_visibility",

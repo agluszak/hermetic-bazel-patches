@@ -18,6 +18,11 @@ if [[ -d /usr/lib64 ]]; then sandbox+=(--sandbox_add_mount_pair=/usr/lib64:/lib6
 
 "${bazel[@]}" test "${sandbox[@]}" --test_output=errors //:ordinary
 "${bazel[@]}" test "${sandbox[@]}" --test_output=errors --experimental_runfiles_union //:merged
+for paths in off strip; do
+    "${bazel[@]}" build "${sandbox[@]}" --experimental_runfiles_union --experimental_output_paths=$paths \
+        //:merged_action //:empty_action
+done
+grep '^bazel-out/cfg/' bazel-bin/merged_action.out
 "${bazel[@]}" run "${sandbox[@]}" --experimental_runfiles_union --build_runfile_links //:merged_bin
 "${bazel[@]}" run "${sandbox[@]}" --experimental_runfiles_union --nobuild_runfile_links //:merged_bin
 if "${bazel[@]}" build "${sandbox[@]}" --experimental_runfiles_union --keep_going \

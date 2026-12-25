@@ -1,8 +1,20 @@
-load(":fixture.bzl", "hardening_test", "marker_reader", "repo_name", "union_binary", "union_test")
+load(":fixture.bzl", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "union_action", "union_binary", "union_test")
 
 union_test(name = "merged")
 
 union_binary(name = "merged_bin")
+
+empty_union_binary(name = "empty_bin")
+
+union_action(
+    name = "merged_action",
+    tool = ":merged_bin",
+)
+
+union_action(
+    name = "empty_action",
+    tool = ":empty_bin",
+)
 
 union_binary(
     name = "conflict_bin",

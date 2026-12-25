@@ -125,3 +125,49 @@ python3 -c 'import os, pty; m, s = pty.openpty(); os.write(s, b"hi"); assert os.
     return [DefaultInfo(executable = script)]
 
 hardening_test = rule(implementation = _hardening_test_impl, test = True)
+
+def _empty_union_binary_impl(ctx):
+    tree = ctx.actions.declare_directory(ctx.label.name + "_tree")
+    ctx.actions.run_shell(
+        outputs = [tree],
+        arguments = [tree.path],
+        command = """mkdir -p "$1" """,
+        mnemonic = "MakeEmptyTree",
+    )
+    script = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(script, "#!/bin/bash\ntest -d \"$0.runfiles/_union/usr/share\"\n", is_executable = True)
+    return [DefaultInfo(
+        executable = script,
+        runfiles = ctx.runfiles(root_symlinks = {"_union_layers/empty/usr/share": tree}),
+    )]
+
+empty_union_binary = rule(
+    implementation = _empty_union_binary_impl,
+    doc = "A tool whose union has no file, only a directory.",
+    executable = True,
+)
+
+def _union_action_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    args = ctx.actions.args()
+    args.add(ctx.executable.tool)
+    args.add(out)
+    ctx.actions.run_shell(
+        outputs = [out],
+        tools = [ctx.attr.tool[DefaultInfo].files_to_run],
+        arguments = [args],
+        command = """
+"$1" || { echo "the tool failed" >&2; ls -lR "$1.runfiles" >&2; exit 1; }
+if touch "$1.runfiles/_union/usr/share/new" 2>/dev/null; then echo "the union is writable" >&2; exit 1; fi
+echo "$1" > "$2"
+""",
+        execution_requirements = {"supports-path-mapping": "1"},
+        mnemonic = "UnionAction",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+union_action = rule(
+    implementation = _union_action_impl,
+    doc = "Runs a tool with a union, which must be read-only although the action can write next to it.",
+    attrs = {"tool": attr.label(executable = True, cfg = "exec")},
+)
