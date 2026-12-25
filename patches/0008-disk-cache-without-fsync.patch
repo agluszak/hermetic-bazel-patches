@@ -1,0 +1,255 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/disk/DiskCacheClient.java b/src/main/java/com/google/devtools/build/lib/remote/disk/DiskCacheClient.java
+index 6a0747e..8ef443c 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/disk/DiskCacheClient.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/disk/DiskCacheClient.java
+@@ -38,12 +38,12 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
+ import com.google.devtools.build.lib.remote.util.Utils;
+ import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.vfs.FileAccessException;
++import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.protobuf.ByteString;
+ import com.google.protobuf.ExtensionRegistryLite;
+ import java.io.BufferedOutputStream;
+-import java.io.FileInputStream;
+ import java.io.FileNotFoundException;
+ import java.io.FileOutputStream;
+ import java.io.IOException;
+@@ -66,6 +66,12 @@ import java.util.concurrent.Executors;
+  * worth the extra complexity; assuming that the collection policy is not overly aggressive, the
+  * likelihood of a race condition is fairly small, and an affected build is able to automatically
+  * recover by retrying.
++ *
++ * <p>Entries are not flushed to stable storage, because on journaling filesystems every flush stalls
++ * all other metadata operations of the build. A crash of the machine can therefore cut short the
++ * entries of the last seconds. The size in the digest tells for blobs, which then count as missing.
++ * Action results have no known size, but one that fits into a page is either complete or empty, and
++ * larger ones are flushed.
+  */
+ public class DiskCacheClient {
+ 
+@@ -73,6 +79,9 @@ public class DiskCacheClient {
+   private static final String CAS_DIR = "cas";
+   private static final String TMP_DIR = "tmp";
+ 
++  /** What a filesystem writes at once. */
++  private static final int PAGE_SIZE = 4096;
++
+   private final ImmutableMap<Store, Path> storeRootMap;
+   private final Path tmpRoot;
+   private final boolean checkActionResultIntegrity;
+@@ -140,6 +149,24 @@ public class DiskCacheClient {
+     return true;
+   }
+ 
++  /**
++   * Like {@link #refresh}, but also returns false for an entry that a crash has cut short. The next
++   * upload replaces it.
++   */
++  private boolean refreshIfComplete(Digest digest, Store store) throws IOException {
++    Path path = toPath(digest, store);
++    FileStatus stat = path.statIfFound();
++    if (stat == null) {
++      return false;
++    }
++    boolean isComplete =
++        switch (store) {
++          case CAS -> stat.getSize() == digest.getSizeBytes();
++          case AC -> stat.getSize() > 0;
++        };
++    return isComplete && refresh(path);
++  }
++
+   /**
+    * Moves an existing file into the cache.
+    *
+@@ -149,7 +176,7 @@ public class DiskCacheClient {
+   public void captureFile(Path src, Digest digest, Store store) throws IOException {
+     Path target = toPath(digest, store);
+ 
+-    if (refresh(target)) {
++    if (refreshIfComplete(digest, store)) {
+       src.delete();
+       return;
+     }
+@@ -162,7 +189,7 @@ public class DiskCacheClient {
+     return executorService.submit(
+         () -> {
+           Path path = toPath(digest, store);
+-          if (!refresh(path)) {
++          if (!refreshIfComplete(digest, store)) {
+             throw new CacheNotFoundException(digest);
+           }
+           Path outPath = null;
+@@ -227,7 +254,7 @@ public class DiskCacheClient {
+       return true;
+     }
+ 
+-    return refresh(toPath(digest, Store.CAS));
++    return refreshIfComplete(digest, Store.CAS);
+   }
+ 
+   private boolean refreshOutputDirectory(Directory dir, boolean stopAtFirstMissing)
+@@ -339,9 +366,15 @@ public class DiskCacheClient {
+   public ListenableFuture<Void> uploadActionResult(ActionKey actionKey, ActionResult actionResult) {
+     return executorService.submit(
+         () -> {
+-          try (InputStream data = actionResult.toByteString().newInput()) {
+-            saveFile(actionKey.digest(), Store.AC, data);
+-          }
++          ByteString data = actionResult.toByteString();
++          save(
++              actionKey.digest(),
++              Store.AC,
++              temp -> {
++                try (InputStream in = data.newInput()) {
++                  copyToTemp(in, temp, /* sync= */ data.size() > PAGE_SIZE);
++                }
++              });
+           return null;
+         });
+   }
+@@ -371,7 +404,7 @@ public class DiskCacheClient {
+               Store.CAS,
+               temp -> {
+                 try (InputStream in = blob.get()) {
+-                  copyToTemp(in, temp);
++                  copyToTemp(in, temp, /* sync= */ false);
+                 }
+               });
+           return null;
+@@ -399,7 +432,7 @@ public class DiskCacheClient {
+   }
+ 
+   public void saveFile(Digest digest, Store store, InputStream in) throws IOException {
+-    save(digest, store, temp -> copyToTemp(in, temp));
++    save(digest, store, temp -> copyToTemp(in, temp, /* sync= */ store == Store.AC));
+   }
+ 
+   /**
+@@ -420,20 +453,17 @@ public class DiskCacheClient {
+           // records when it was last stored or retrieved.
+           temp.chmod(0644);
+           temp.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+-          // Fsync temp before we rename it to avoid data loss in the case of machine
+-          // crashes (the OS may reorder the writes and the rename).
+-          syncFile(temp);
+         });
+   }
+ 
+-  private static void copyToTemp(InputStream in, Path temp) throws IOException {
++  private static void copyToTemp(InputStream in, Path temp, boolean sync) throws IOException {
+     try (var out = temp.getOutputStream()) {
+       var bufferedOut = new BufferedOutputStream(out);
+       in.transferTo(bufferedOut);
+       bufferedOut.flush();
+       // Fsync temp before we rename it to avoid data loss in the case of machine
+       // crashes (the OS may reorder the writes and the rename).
+-      if (out instanceof FileOutputStream fos) {
++      if (sync && out instanceof FileOutputStream fos) {
+         fos.getFD().sync();
+       }
+     }
+@@ -449,7 +479,7 @@ public class DiskCacheClient {
+ 
+     // CAS entries are content-addressed and thus automatically have the correct content if they
+     // exist.
+-    if (store == Store.CAS && refresh(path)) {
++    if (store == Store.CAS && refreshIfComplete(digest, store)) {
+       return;
+     }
+ 
+@@ -469,13 +499,4 @@ public class DiskCacheClient {
+       throw e;
+     }
+   }
+-
+-  /** Flushes a file's contents to stable storage, where the filesystem supports it. */
+-  private static void syncFile(Path path) throws IOException {
+-    try (InputStream in = path.getInputStream()) {
+-      if (in instanceof FileInputStream fileInputStream) {
+-        fileInputStream.getFD().sync();
+-      }
+-    }
+-  }
+ }
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/disk/DiskCacheClientTest.java b/src/test/java/com/google/devtools/build/lib/remote/disk/DiskCacheClientTest.java
+index f3c965f..4b80d0e 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/disk/DiskCacheClientTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/disk/DiskCacheClientTest.java
+@@ -157,11 +157,11 @@ public class DiskCacheClientTest {
+ 
+     // The contents would match under normal operation. This serves to check that we don't
+     // unnecessarily overwrite the file.
+-    Path path = populateCas(digest, "existing contents");
++    Path path = populateCas(digest, "CONTENTS");
+ 
+     var unused = getFromFuture(client.uploadFile(digest, file));
+ 
+-    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("existing contents");
++    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("CONTENTS");
+     assertThat(path.getLastModifiedTimeNanos()).isNotEqualTo(0);
+   }
+ 
+@@ -221,14 +221,58 @@ public class DiskCacheClientTest {
+ 
+     // The contents would match under normal operation. This serves to check that we don't
+     // unnecessarily overwrite the file.
+-    Path path = populateCas(digest, "existing contents");
++    Path path = populateCas(digest, "CONTENTS");
+ 
+     var unused = getFromFuture(client.uploadBlob(digest, blob));
+ 
+-    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("existing contents");
++    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("CONTENTS");
+     assertThat(path.getLastModifiedTimeNanos()).isNotEqualTo(0);
+   }
+ 
++  @Test
++  public void uploadFile_whenCutShort_replacesEntry() throws Exception {
++    Path file = fs.getPath("/file");
++    FileSystemUtils.writeContent(file, UTF_8, "contents");
++    Digest digest = getDigest("contents");
++    Path path = populateCas(digest, "cont");
++
++    var unused = getFromFuture(client.uploadFile(digest, file));
++
++    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("contents");
++  }
++
++  @Test
++  public void downloadBlob_whenCutShort_throwsCacheNotFoundException() throws Exception {
++    Digest digest = getDigest("contents");
++    populateCas(digest, "");
++
++    assertThrows(
++        CacheNotFoundException.class,
++        () -> getFromFuture(client.downloadBlob(digest, new ByteArrayOutputStream())));
++  }
++
++  @Test
++  public void downloadActionResult_whenEmpty_returnsNull() throws Exception {
++    ActionKey actionKey = new ActionKey(getDigest("key"));
++    populateAc(actionKey, ActionResult.getDefaultInstance());
++
++    assertThat(getFromFuture(client.downloadActionResult(actionKey))).isNull();
++  }
++
++  @Test
++  public void downloadActionResult_withReferencedFileCutShort_returnsNull() throws Exception {
++    Digest fileDigest = getDigest("contents");
++    ActionKey actionKey = new ActionKey(getDigest("key"));
++    populateAc(
++        actionKey,
++        ActionResult.newBuilder()
++            .addOutputFiles(OutputFile.newBuilder().setDigest(fileDigest).build())
++            .build());
++    populateCas(fileDigest, "cont");
++
++    assertThat(getFromFuture(client.downloadActionResult(actionKey))).isNull();
++  }
++
+   @Test
+   public void uploadActionResult_whenMissing_populatesAc() throws Exception {
+     ActionKey actionKey = new ActionKey(getDigest("key"));

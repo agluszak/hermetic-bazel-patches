@@ -47,6 +47,11 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   key depends only on `(integrity, is_executable, canonical_id)` — never on any tool executable,
   execution platform, or mirror URL — so cached downloads survive tool/crate rebuilds, `bazel clean`,
   offline builds (`--repository_disable_download`), and remote execution.
+- `patches/0008-disk-cache-without-fsync.patch` — Stops flushing every entry of the disk cache. On ext4,
+  each flush commits the journal, which stalls all other renames and links of the build. A machine crash
+  can now cut short the entries of the last seconds, so an entry whose size differs from its digest, or
+  an empty action result, counts as missing and is replaced. Action results larger than a page are still
+  flushed.
 
 ## Building locally
 
