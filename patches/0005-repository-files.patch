@@ -1,0 +1,132 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/BUILD b/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/BUILD
+index 61e40dd..1b208fc 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/BUILD
+@@ -64,6 +64,7 @@ java_library(
+         "//third_party/java/guava:collect",
+         "//third_party/java/guava:concurrent",
+         "//third_party/java/guava:eventbus",
++        "//third_party/java/guava:hash",
+         "//third_party/java/java_diff_utils",
+         "//third_party/java/jsr305_annotations",
+         "//third_party/java/protobuf:protobuf_lite",
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContext.java b/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContext.java
+index 8f34308..fc5aa16 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContext.java
++++ b/src/main/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContext.java
+@@ -20,6 +20,7 @@ import com.github.difflib.patch.PatchFailedException;
+ import com.google.common.base.Strings;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
++import com.google.common.hash.Hashing;
+ import com.google.devtools.build.docgen.annot.DocCategory;
+ import com.google.devtools.build.lib.analysis.BlazeDirectories;
+ import com.google.devtools.build.lib.bazel.debug.WorkspaceRuleEvent;
+@@ -35,6 +36,7 @@ import com.google.devtools.build.lib.repository.RepositoryFetchProgress;
+ import com.google.devtools.build.lib.rules.repository.RepoRecordedInput;
+ import com.google.devtools.build.lib.runtime.ProcessWrapper;
+ import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
++import com.google.devtools.build.lib.unsafe.StringUnsafe;
+ import com.google.devtools.build.lib.util.StringUtilities;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+@@ -202,6 +204,44 @@ public class StarlarkRepositoryContext extends StarlarkBaseExternalContext {
+         method);
+   }
+ 
++  @StarlarkMethod(
++      name = "sha256",
++      doc = "Returns the SHA-256 digest of a string in hexadecimal.",
++      parameters = {@Param(name = "content", doc = "The string to hash.")})
++  public String sha256(String content) {
++    return Hashing.sha256().hashBytes(StringUnsafe.getInternalStringBytes(content)).toString();
++  }
++
++  @StarlarkMethod(
++      name = "chmod",
++      doc = "Sets the permissions of a file or directory, whatever the umask is.",
++      useStarlarkThread = true,
++      parameters = {
++        @Param(
++            name = "path",
++            allowedTypes = {
++              @ParamType(type = String.class),
++              @ParamType(type = Label.class),
++              @ParamType(type = StarlarkPath.class)
++            },
++            doc = "The path of the file or directory."),
++        @Param(name = "mode", doc = "The permissions in octal, such as <code>0o644</code>."),
++      })
++  public void chmod(Object path, StarlarkInt mode, StarlarkThread thread)
++      throws RepositoryFunctionException, EvalException, InterruptedException {
++    StarlarkPath p = getPath(path, thread);
++    int permissions = mode.toInt("mode");
++    if (permissions < 0 || permissions > 0777) {
++      throw Starlark.errorf("'mode' must be between 0 and 0o777");
++    }
++    try {
++      checkInOutputDirectory("write", p);
++      p.getPath().chmod(permissions);
++    } catch (IOException e) {
++      throw new RepositoryFunctionException(e, Transience.TRANSIENT);
++    }
++  }
++
+   // This method must not be moved to ModuleExtensionContext as the FS-specific watch in its
+   // implementation would cause lock files to differ across platforms. Module extensions can use
+   // `copy` instead.
+@@ -234,9 +274,31 @@ public class StarlarkRepositoryContext extends StarlarkBaseExternalContext {
+               @ParamType(type = StarlarkPath.class)
+             },
+             doc = "The path of the symlink to create."),
++        @Param(
++            name = "resolve",
++            defaultValue = "True",
++            named = true,
++            positional = false,
++            doc =
++                "If false, <code>target</code> is a string that the symlink contains as it is, so"
++                    + " it can be relative and need not exist."),
+       })
+-  public void symlink(Object target, Object linkName, StarlarkThread thread)
++  public void symlink(Object target, Object linkName, Boolean resolve, StarlarkThread thread)
+       throws RepositoryFunctionException, EvalException, InterruptedException {
++    if (!resolve) {
++      if (!(target instanceof String text)) {
++        throw Starlark.errorf("'target' must be a string if 'resolve' is false");
++      }
++      StarlarkPath link = getPath(linkName, thread);
++      try {
++        checkInOutputDirectory("write", link);
++        makeDirectories(link.getPath());
++        link.getPath().createSymbolicLink(PathFragment.create(text));
++      } catch (IOException e) {
++        throw new RepositoryFunctionException(e, Transience.TRANSIENT);
++      }
++      return;
++    }
+     StarlarkPath targetPath = getPath(target, thread);
+     StarlarkPath linkPath = getPath(linkName, thread);
+     WorkspaceRuleEvent w =
+diff --git a/src/test/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContextTest.java b/src/test/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContextTest.java
+index d4977f1..7262a7a 100644
+--- a/src/test/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContextTest.java
++++ b/src/test/java/com/google/devtools/build/lib/bazel/repository/starlark/StarlarkRepositoryContextTest.java
+@@ -697,7 +697,7 @@ public final class StarlarkRepositoryContextTest {
+     setUpRepo("test");
+     context.createFile(context.getPath("foo", thread), "foobar", true, true, thread);
+ 
+-    context.symlink(context.getPath("foo", thread), context.getPath("bar", thread), thread);
++    context.symlink(context.getPath("foo", thread), context.getPath("bar", thread), true, thread);
+     testOutputFile(outputDirectory.getChild("bar"), "foobar");
+ 
+     assertThat(context.getPath("bar", thread).realpath()).isEqualTo(context.getPath("foo", thread));
+@@ -733,7 +733,7 @@ public final class StarlarkRepositoryContextTest {
+     setUpRepo("test");
+     var src = scratch.file(root.getRelative("foo").getPathString(), "new");
+     context.createFile(context.getPath("target", thread), "old", false, false, thread);
+-    context.symlink(context.getPath("target", thread), context.getPath("link", thread), thread);
++    context.symlink(context.getPath("target", thread), context.getPath("link", thread), true, thread);
+     var targetDir = scratch.dir(root.getRelative("target_dir").getPathString());
+     outputDirectory.getChild("dir_link").createSymbolicLink(targetDir);
+ 

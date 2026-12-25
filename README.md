@@ -31,6 +31,9 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   [Bazel #31563](https://github.com/bazelbuild/bazel/pull/31563) to avoid reloading packages when
   sandbox hardlinks change the metadata of unchanged BUILD and Starlark files. Drop this patch
   when the pinned release includes the upstream fix.
+- `patches/0005-repository-files.patch` — Lets repository rules create files exactly as a package has them, without
+  programs of the host: `repository_ctx.symlink(target, link, resolve = False)` keeps a relative or dangling target,
+  `chmod(path, mode)` ignores the umask, and `sha256(content)` returns the digest of a string.
 
 ## Building locally
 
@@ -61,6 +64,7 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
 - Platform-driven hermetic root mounts (auto-fetched via Skyframe with no CLI `/usr`/`/etc` mount
   flags or manual `bazel fetch`), digest mismatch rejection, explicit-environment action cache
   invalidation when the platform digest changes, and `container-image` `@sha256:` digest extraction
+- Relative dangling links, permissions and digests in repository rules
 - Disk cache hits with the same root, and none after only `sandbox.hermetic_root_digest` changes
 - Hermetic `--experimental_hermetic_sandbox_empty_sys` (empty read-only `/sys`) and
   `--sandbox_explicit_pseudoterminal` (working private `devpts` / `pty.openpty()`)

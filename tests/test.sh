@@ -73,6 +73,10 @@ sed -i '/name = "exec_root"/,/^)/ {
 "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root //:read_marker
 test "$(cat bazel-bin/read_marker.out)" = "root-B"
 
+root_a=$(echo "$work"/output/external/*fake_root_a)
+test "$(readlink "$root_a/etc/dangling")" = ../missing
+test "$(stat -c %a "$root_a/etc/root_marker")" = 640
+
 # Verify hermetic /sys empty tmpfs and private /dev/pts pseudoterminals.
 "${bazel[@]}" test "${sandbox[@]}" --experimental_hermetic_sandbox_empty_sys \
     --sandbox_explicit_pseudoterminal --test_output=errors //:hardening
