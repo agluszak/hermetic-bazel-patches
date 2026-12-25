@@ -1,5 +1,5 @@
 diff --git a/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java b/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
-index 5b9692d..7e94589 100644
+index 5b9692d..e9894e4 100644
 --- a/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
 +++ b/src/main/java/com/google/devtools/build/lib/actions/ActionExecutionContext.java
 @@ -41,6 +41,7 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
@@ -10,13 +10,18 @@ index 5b9692d..7e94589 100644
  import java.util.Map;
  import java.util.SortedMap;
  import javax.annotation.Nullable;
-@@ -66,6 +67,11 @@ public class ActionExecutionContext implements Closeable, ActionContext.ActionCo
+@@ -66,6 +67,16 @@ public class ActionExecutionContext implements Closeable, ActionContext.ActionCo
        return execPath;
      }
  
 +    @Override
 +    public List<SymlinkEntry> getUnionLayers() {
 +      return wrapped.getUnionLayers();
++    }
++
++    @Override
++    public boolean hasUnionLayers() {
++      return wrapped.hasUnionLayers();
 +    }
 +
      @Override
@@ -51,7 +56,7 @@ index 00de0c1..789f9bf 100644
  )
  
 diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
-index b98f063..5ed40c9 100644
+index b98f063..52ba237 100644
 --- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
 +++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesArtifactValue.java
 @@ -15,6 +15,8 @@ package com.google.devtools.build.lib.actions;
@@ -205,7 +210,7 @@ index b98f063..5ed40c9 100644
 +  }
 +
 +  private SortedMap<PathFragment, Artifact> project() {
-+    if (runfilesTree.getUnionLayers().isEmpty()) {
++    if (!runfilesTree.hasUnionLayers()) {
 +      return null;
 +    }
 +    var contents = new HashMap<Artifact, TreeArtifactValue>();
@@ -238,7 +243,7 @@ index b98f063..5ed40c9 100644
      mapping.forEach(
          (path, artifact) -> {
 diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
-index ac6fcf2..962a594 100644
+index ac6fcf2..848b153 100644
 --- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
 +++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTree.java
 @@ -20,6 +20,7 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.Run
@@ -249,7 +254,7 @@ index ac6fcf2..962a594 100644
  import java.util.SortedMap;
  import javax.annotation.Nullable;
  
-@@ -27,6 +28,14 @@ import javax.annotation.Nullable;
+@@ -27,6 +28,19 @@ import javax.annotation.Nullable;
  // TODO(bazel-team): Ideally we could refer to Runfiles objects directly here, but current package
  // structure makes this difficult. Consider moving things around to make this possible.
  public interface RunfilesTree {
@@ -261,11 +266,16 @@ index ac6fcf2..962a594 100644
 +    return List.of();
 +  }
 +
++  /** Whether there are union layers. Implementations should answer this without a list of them. */
++  default boolean hasUnionLayers() {
++    return !getUnionLayers().isEmpty();
++  }
++
    /** Returns the exec path of the root directory of the runfiles tree. */
    PathFragment getExecPath();
  
 diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
-index 8e55ea6..428d7bc 100644
+index 8e55ea6..6992a6d 100644
 --- a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
 +++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeAction.java
 @@ -22,6 +22,7 @@ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
@@ -285,7 +295,7 @@ index 8e55ea6..428d7bc 100644
      try {
        return createRunfilesArtifactValue(inputMetadataProvider);
 +    } catch (IllegalArgumentException e) {
-+      if (runfilesTree.getUnionLayers().isEmpty()) {
++      if (!runfilesTree.hasUnionLayers()) {
 +        throw e;
 +      }
 +      throw ActionExecutionException.fromExecException(
@@ -328,7 +338,7 @@ index 8e55ea6..428d7bc 100644
        Fingerprint fp) {
 -    // Only the set of inputs matters, and the dependency checker is
 -    // responsible for considering those.
-+    if (!runfilesTree.getUnionLayers().isEmpty()) {
++    if (runfilesTree.hasUnionLayers()) {
 +      // Changing only a destination can turn a valid union into a collision.
 +      runfilesTree.fingerprint(actionKeyContext, fp, false);
 +    }
@@ -336,7 +346,7 @@ index 8e55ea6..428d7bc 100644
  
    @Nullable
 diff --git a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
-index 8a687d7..52bc6bd 100644
+index 8a687d7..5fc7106 100644
 --- a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
 +++ b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
 @@ -54,6 +54,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -347,15 +357,19 @@ index 8a687d7..52bc6bd 100644
  import java.util.Map;
  import java.util.Set;
  import java.util.SortedMap;
-@@ -119,6 +120,7 @@ public final class RunfilesSupport {
+@@ -119,6 +120,11 @@ public final class RunfilesSupport {
       */
      @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
  
 +    private final boolean enableUnion;
++
++    /** Whether there are union layers, once somebody has asked. Many actions do for the same tree. */
++    @Nullable private volatile Boolean hasUnionLayers;
++
      private final boolean buildRunfileLinks;
      private final RunfileSymlinksMode runfileSymlinksMode;
  
-@@ -129,9 +131,11 @@ public final class RunfilesSupport {
+@@ -129,9 +135,11 @@ public final class RunfilesSupport {
          @Nullable ArtifactRoot originatingTargetRoot,
          boolean buildRunfileLinks,
          boolean cacheMapping,
@@ -367,7 +381,7 @@ index 8a687d7..52bc6bd 100644
        this.repoMappingManifest = repoMappingManifest;
        this.originatingTargetRoot = originatingTargetRoot;
        this.buildRunfileLinks = buildRunfileLinks;
-@@ -148,6 +152,7 @@ public final class RunfilesSupport {
+@@ -148,6 +156,7 @@ public final class RunfilesSupport {
            /* originatingTargetRoot= */ null,
            /* buildRunfileLinks= */ false,
            /* cacheMapping= */ false,
@@ -375,7 +389,7 @@ index 8a687d7..52bc6bd 100644
            RunfileSymlinksMode.CREATE);
      }
  
-@@ -160,9 +165,20 @@ public final class RunfilesSupport {
+@@ -160,9 +169,35 @@ public final class RunfilesSupport {
            /* originatingTargetRoot= */ null,
            /* buildRunfileLinks= */ false,
            cacheMapping,
@@ -393,20 +407,36 @@ index 8a687d7..52bc6bd 100644
 +          : List.of();
 +    }
 +
++    @Override
++    public boolean hasUnionLayers() {
++      if (!enableUnion) {
++        return false;
++      }
++      Boolean result = hasUnionLayers;
++      if (result == null) {
++        result =
++            runfiles.getRootSymlinks().toList().stream()
++                .anyMatch(entry -> entry.getPath().startsWith(UNION_LAYERS));
++        hasUnionLayers = result;
++      }
++      return result;
++    }
++
      @Override
      public PathFragment getExecPath() {
        return execPath;
-@@ -230,6 +246,9 @@ public final class RunfilesSupport {
+@@ -230,6 +265,10 @@ public final class RunfilesSupport {
      @Override
      public void fingerprint(
          ActionKeyContext actionKeyContext, Fingerprint fp, boolean digestAbsolutePaths) {
-+      if (!getUnionLayers().isEmpty()) {
++      // Looking for layers would flatten the nested set for every action with runfiles.
++      if (enableUnion) {
 +        fp.addString("bazel-runfiles-union-v1");
 +      }
        runfiles.fingerprint(actionKeyContext, fp, digestAbsolutePaths, originatingTargetRoot);
      }
  
-@@ -351,6 +370,7 @@ public final class RunfilesSupport {
+@@ -351,6 +390,7 @@ public final class RunfilesSupport {
              preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
              buildRunfileLinks,
              cacheRunfilesMappings(ruleContext),
@@ -414,7 +444,7 @@ index 8a687d7..52bc6bd 100644
              runfileSymlinksMode);
  
      createRunfilesTreeArtifactAction(
-@@ -592,6 +612,7 @@ public final class RunfilesSupport {
+@@ -592,6 +632,7 @@ public final class RunfilesSupport {
              preferTargetConfigurationRunfiles ? runfilesTreeArtifact.getRoot() : null,
              buildRunfilesLinks,
              false,
@@ -473,7 +503,7 @@ index 393d6c6..0862afe 100644
          "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
          "//src/main/java/com/google/devtools/build/lib/skyframe:tree_artifact_value",
 diff --git a/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java b/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
-index d6c00f9..9dca942 100644
+index d6c00f9..bbff6cf 100644
 --- a/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
 +++ b/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
 @@ -17,12 +17,18 @@ import static java.nio.charset.StandardCharsets.ISO_8859_1;
@@ -512,7 +542,7 @@ index d6c00f9..9dca942 100644
      for (RunfilesTree tree : runfilesTrees) {
        PathFragment runfilesDir = tree.getExecPath();
 -      if (tree.isBuildRunfileLinks()) {
-+      if (tree.isBuildRunfileLinks() && tree.getUnionLayers().isEmpty()) {
++      if (tree.isBuildRunfileLinks() && !tree.hasUnionLayers()) {
          continue;
        }
  
@@ -520,7 +550,7 @@ index d6c00f9..9dca942 100644
      PathFragment outputManifestExecPath =
          RunfilesSupport.outputManifestExecPath(tree.getExecPath());
      Path outputManifest = execRoot.getRelative(outputManifestExecPath);
-+    boolean hasUnion = !tree.getUnionLayers().isEmpty();
++    boolean hasUnion = tree.hasUnionLayers();
      try {
        // Avoid rebuilding the runfiles directory if the manifest in it matches the input manifest,
        // implying the symlinks exist and are already up to date. If the output manifest is a
@@ -852,7 +882,7 @@ index 6221bbd..7359d59 100644
 +      var metadataProvider = context.getInputMetadataProvider();
 +      if (metadataProvider != null && metadataProvider.getRunfilesTrees() != null) {
 +        for (var tree : metadataProvider.getRunfilesTrees()) {
-+          if (!tree.getUnionLayers().isEmpty()) {
++          if (tree.hasUnionLayers()) {
 +            unionRoots.add(
 +                SpawnInputExpander.mapForRunfiles(
 +                    spawn.getPathMapper(),
