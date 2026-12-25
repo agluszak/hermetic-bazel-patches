@@ -209,3 +209,40 @@ symlinked_tree = rule(
     implementation = _symlinked_tree_impl,
     doc = "Exercises prefetching a disk-cached TreeArtifact with internal file and directory symlinks.",
 )
+
+def _downloaded_file_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".bin")
+    url = ctx.var.get("dl_url", "")
+    urls = [u for u in url.split(",") if u] if url else ctx.attr.urls
+    ctx.actions.download(
+        output = out,
+        url = urls,
+        integrity = ctx.attr.integrity,
+        sha256 = ctx.attr.sha256,
+        is_executable = ctx.attr.is_executable,
+        mnemonic = "TestDownload",
+        progress_message = "Downloading %{label}",
+    )
+    if not ctx.attr.consume:
+        return [DefaultInfo(files = depset([out]))]
+    result = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        inputs = [out],
+        outputs = [result],
+        arguments = [out.path, result.path],
+        command = 'test "$(cat "$1")" = "downloaded-payload" && cat "$1" > "$2"',
+        mnemonic = "ConsumeDownload",
+    )
+    return [DefaultInfo(files = depset([result]))]
+
+downloaded_file = rule(
+    implementation = _downloaded_file_impl,
+    doc = "Exercises ctx.actions.download directly or consumed by a downstream action.",
+    attrs = {
+        "urls": attr.string_list(),
+        "integrity": attr.string(),
+        "sha256": attr.string(),
+        "is_executable": attr.bool(),
+        "consume": attr.bool(),
+    },
+)

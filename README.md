@@ -40,6 +40,13 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   symlinks overwrites symlinks on disk with regular files and races `setContentsProxy()` on shared
   metadata, triggering spurious `"input dependency ... was modified during execution"` failures in
   hermetic Linux sandboxes.
+- `patches/0007-actions-download.patch` — Adds `ctx.actions.download(output, url, integrity=...,
+  sha256=..., is_executable=..., canonical_id=..., headers=..., mnemonic=..., progress_message=...)`
+  backed by Bazel's own `DownloadManager` and content-addressed `--repository_cache`. Exactly one
+  checksum (`integrity` or `sha256`) is required and validated during analysis; the `DownloadAction`
+  key depends only on `(integrity, is_executable, canonical_id)` — never on any tool executable,
+  execution platform, or mirror URL — so cached downloads survive tool/crate rebuilds, `bazel clean`,
+  offline builds (`--repository_disable_download`), and remote execution.
 
 ## Building locally
 
@@ -75,6 +82,10 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
 - Lazily prefetching a disk-cached `TreeArtifact` containing internal file and directory symlinks
   into a hermetic Linux sandbox without overwriting symlinks or triggering false concurrent
   modification failures
+- `ctx.actions.download` with mirror fallback, SRI (`sha512-`) and hex `sha256` verification,
+  `is_executable`, offline `--repository_cache` hits after `bazel clean` and server shutdown,
+  action-key invariance across URL changes, checksum mismatch rejection, and RBE consumption under
+  `--remote_download_minimal`
 - Hermetic `--experimental_hermetic_sandbox_empty_sys` (empty read-only `/sys`) and
   `--sandbox_explicit_pseudoterminal` (working private `devpts` / `pty.openpty()`)
 - Remote execution against a pinned local NativeLink worker inside a private network namespace

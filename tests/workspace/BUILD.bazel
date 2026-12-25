@@ -1,4 +1,4 @@
-load(":fixture.bzl", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "symlinked_tree", "union_action", "union_binary", "union_test")
+load(":fixture.bzl", "downloaded_file", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "symlinked_tree", "union_action", "union_binary", "union_test")
 
 union_test(name = "merged")
 
@@ -83,3 +83,21 @@ marker_reader(name = "read_marker")
 hardening_test(name = "hardening")
 
 symlinked_tree(name = "symlinked_tree")
+
+# SHA-256 and SHA-512 of "downloaded-payload\n"
+downloaded_file(
+    name = "download_sri",
+    integrity = "sha512-M7m6Hnpx4HiuIRQHv14VzzVvYgbHsyWDMIJUnGzSdeO62BZTKk4OKIhahdYKRNVGysms4appP1Z5FgiEFrVkoQ==",
+)
+
+downloaded_file(
+    name = "download_bad_hash",
+    sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+)
+
+downloaded_file(
+    name = "download_consumed",
+    consume = True,
+    is_executable = True,
+    sha256 = "bcb0fb9711afb9ff74436071cc438a16827f756857f5b8bd5aa383eaab517b0b",
+)

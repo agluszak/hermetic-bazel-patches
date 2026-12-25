@@ -5,11 +5,12 @@ binary=$(realpath "${1:?pass the path to the patched Bazel executable}")
 here=$(dirname "$(realpath "$0")")
 mkdir -p "$HOME/.cache"
 work=$(mktemp -d "$HOME/.cache/bazel-union-test.XXXXXXXX")
-trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+http_pid=""
+trap '[[ -n "$http_pid" ]] && kill "$http_pid" 2>/dev/null || true; chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 cp -r "$here/workspace" "$work/"
 cd "$work/workspace"
 bazel=("$binary" --batch --ignore_all_rc_files --output_base="$work/output")
-common=(--repo_contents_cache="$work/repo_cache")
+common=(--repo_contents_cache="$work/repo_cache" --repository_cache="$work/dl_cache")
 sandbox=("${common[@]}" --experimental_use_hermetic_linux_sandbox --spawn_strategy=linux-sandbox
          --sandbox_add_mount_pair=/usr --sandbox_add_mount_pair=/usr/bin:/bin
          --sandbox_add_mount_pair=/usr/lib:/lib --sandbox_add_mount_pair=/etc
@@ -89,6 +90,80 @@ test "$(readlink bazel-bin/symlinked_tree_tree/.claude/skills)" = ../.agents/ski
 # Verify hermetic /sys empty tmpfs and private /dev/pts pseudoterminals.
 "${bazel[@]}" test "${sandbox[@]}" --experimental_hermetic_sandbox_empty_sys \
     --sandbox_explicit_pseudoterminal --test_output=errors //:hardening
+
+# Verify ctx.actions.download: mirror fallback, SRI + hex sha256, is_executable, action-cache
+# key invariance across URL changes, offline --repository_cache hits after clean, and hash mismatch.
+mkdir -p "$work/http_root"
+printf 'downloaded-payload\n' > "$work/http_root/payload.bin"
+python3 - "$work/http_root" "$work/http_port" <<'PY' &
+import functools, http.server, sys
+root, port_file = sys.argv[1], sys.argv[2]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+with open(port_file, "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+http_pid=$!
+for _ in {1..50}; do [[ -s "$work/http_port" ]] && break; sleep 0.1; done
+http_port=$(cat "$work/http_port")
+dl_flags=("${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root)
+
+"${bazel[@]}" build "${dl_flags[@]}" \
+    --define="dl_url=http://127.0.0.1:${http_port}/missing,http://127.0.0.1:${http_port}/payload.bin" \
+    //:download_sri
+test "$(cat bazel-bin/download_sri.bin)" = "downloaded-payload"
+
+"${bazel[@]}" build "${dl_flags[@]}" \
+    --define="dl_url=http://127.0.0.1:${http_port}/payload.bin" \
+    //:download_consumed
+test "$(cat bazel-bin/download_consumed.out)" = "downloaded-payload"
+test -x bazel-bin/download_consumed.bin
+
+if "${bazel[@]}" build "${dl_flags[@]}" \
+    --define="dl_url=http://127.0.0.1:${http_port}/payload.bin" \
+    //:download_bad_hash > "$work/bad_dl" 2>&1; then
+    echo "Expected checksum mismatch in ctx.actions.download to fail" >&2
+    exit 1
+fi
+grep -iE 'checksum|does not match' "$work/bad_dl" || { cat "$work/bad_dl"; exit 1; }
+
+# Stop the HTTP server and verify both action-cache invariance (no repo cache entry needed) and
+# offline repository_cache recovery after bazel clean.
+kill "$http_pid" 2>/dev/null || true
+wait "$http_pid" 2>/dev/null || true
+http_pid=""
+
+payload_sha256=bcb0fb9711afb9ff74436071cc438a16827f756857f5b8bd5aa383eaab517b0b
+payload_sha512=$(printf 'downloaded-payload\n' | sha512sum | awk '{print $1}')
+test -f "$work/dl_cache/content_addressable/sha256/$payload_sha256/file"
+test -f "$work/dl_cache/content_addressable/sha512/$payload_sha512/file"
+cp -a "$work/dl_cache" "$work/no_payload_cache"
+rm -rf "$work/no_payload_cache/content_addressable/sha256/$payload_sha256" \
+       "$work/no_payload_cache/content_addressable/sha512/$payload_sha512"
+
+"${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root \
+    --repository_cache="$work/no_payload_cache" --repository_disable_download \
+    --define="dl_url=http://127.0.0.1:1/dead" \
+    //:download_sri 2>&1 | tee "$work/dl_action_cache_hit"
+grep -F 'action cache hit' "$work/dl_action_cache_hit"
+
+"${bazel[@]}" clean
+"${bazel[@]}" build "${dl_flags[@]}" --repository_disable_download \
+    --define="dl_url=http://127.0.0.1:1/dead" \
+    //:download_sri //:download_consumed
+test "$(cat bazel-bin/download_sri.bin)" = "downloaded-payload"
+test "$(cat bazel-bin/download_consumed.out)" = "downloaded-payload"
+
+"${bazel[@]}" clean
+if "${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root \
+    --repository_cache="$work/no_payload_cache" --repository_disable_download \
+    --define="dl_url=http://127.0.0.1:1/dead" \
+    //:download_sri > "$work/offline_miss" 2>&1; then
+    echo "Expected offline cache miss to fail" >&2
+    exit 1
+fi
+grep -F 'download is disabled' "$work/offline_miss" || { cat "$work/offline_miss"; exit 1; }
 
 # Use the upstream self-test cluster with private loopback and no external executor.
 case $(uname -m) in

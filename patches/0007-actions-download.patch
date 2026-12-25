@@ -1,0 +1,1389 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/BUILD b/src/main/java/com/google/devtools/build/lib/analysis/BUILD
+index 3ab616a..6c3c86a 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/analysis/BUILD
+@@ -180,6 +180,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:abstract_file_write_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:action_construction_context",
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:buildinfo_file_write_action",
++        "//src/main/java/com/google/devtools/build/lib/analysis/actions:download_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:file_write_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:lazy_write_nested_set_of_tuple_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:parameter_file_write_action",
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD b/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
+index 4024e49..3f0bfb8 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
+@@ -116,6 +116,27 @@ java_library(
+     ],
+ )
+ 
++java_library(
++    name = "download_action",
++    srcs = [
++        "DownloadAction.java",
++        "DownloadActionContext.java",
++    ],
++    deps = [
++        "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
++        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
++        "//src/main/java/com/google/devtools/build/lib/concurrent:thread_safety",
++        "//src/main/java/com/google/devtools/build/lib/util",
++        "//src/main/protobuf:failure_details_java_proto",
++        "//third_party/java/guava:base",
++        "//third_party/java/guava:collect",
++        "//third_party/java/guava:io",
++        "//third_party/java/jsr305_annotations",
++    ],
++)
++
+ java_library(
+     name = "file_write_action",
+     srcs = ["FileWriteAction.java"],
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java
+new file mode 100644
+index 0000000..59e269d
+--- /dev/null
++++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java
+@@ -0,0 +1,264 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.analysis.actions;
++
++import static com.google.common.base.Preconditions.checkArgument;
++import static com.google.common.base.Preconditions.checkNotNull;
++
++import com.google.common.base.Ascii;
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
++import com.google.common.io.BaseEncoding;
++import com.google.devtools.build.lib.actions.AbstractAction;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.ActionExecutionException;
++import com.google.devtools.build.lib.actions.ActionKeyContext;
++import com.google.devtools.build.lib.actions.ActionOwner;
++import com.google.devtools.build.lib.actions.ActionResult;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.EnvironmentalExecException;
++import com.google.devtools.build.lib.actions.ExecException;
++import com.google.devtools.build.lib.actions.InputMetadataProvider;
++import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
++import com.google.devtools.build.lib.collect.nestedset.Order;
++import com.google.devtools.build.lib.concurrent.ThreadSafety.Immutable;
++import com.google.devtools.build.lib.server.FailureDetails.Execution;
++import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
++import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
++import com.google.devtools.build.lib.util.Fingerprint;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.Base64;
++import java.util.List;
++import java.util.Map;
++import javax.annotation.Nullable;
++
++/**
++ * Built-in action that downloads a checksum-pinned file using Bazel's own downloader and repository
++ * download cache.
++ *
++ * <p>Because the output is cryptographically verified against {@link #integrity}, the action key
++ * depends only on the canonical integrity digest, executable bit, and optional {@code canonicalId}
++ * — never on any tool binary, execution platform, or mirror URL.
++ */
++@Immutable
++public final class DownloadAction extends AbstractAction {
++
++  /** The default mnemonic for a download action. */
++  public static final String MNEMONIC = "Download";
++
++  private static final String GUID = "8f2c7b19-4d3e-4e51-9a88-c507f4b21d63";
++
++  private final ImmutableList<URI> urls;
++  private final String integrity;
++  private final boolean isExecutable;
++  private final String canonicalId;
++  private final ImmutableMap<String, List<String>> headers;
++  private final String mnemonic;
++  @Nullable private final String progressMessage;
++
++  public DownloadAction(
++      ActionOwner owner,
++      Artifact output,
++      ImmutableList<URI> urls,
++      String integrity,
++      boolean isExecutable,
++      String canonicalId,
++      ImmutableMap<String, List<String>> headers,
++      String mnemonic,
++      @Nullable String progressMessage) {
++    super(owner, NestedSetBuilder.emptySet(Order.STABLE_ORDER), ImmutableSet.of(output));
++    checkArgument(!urls.isEmpty(), "urls must not be empty");
++    this.urls = urls;
++    this.integrity = checkNotNull(integrity);
++    this.isExecutable = isExecutable;
++    this.canonicalId = checkNotNull(canonicalId);
++    this.headers = checkNotNull(headers);
++    this.mnemonic = checkNotNull(mnemonic);
++    this.progressMessage = progressMessage;
++  }
++
++  /**
++   * Validates and canonicalizes a checksum supplied as either hex {@code sha256} or SRI {@code
++   * integrity}. Exactly one must be non-empty.
++   */
++  public static String normalizeIntegrity(String sha256, String integrity) {
++    boolean hasSha256 = !sha256.isEmpty();
++    boolean hasIntegrity = !integrity.isEmpty();
++    if (hasSha256 == hasIntegrity) {
++      throw new IllegalArgumentException(
++          hasSha256
++              ? "download() accepts only one of 'integrity' or 'sha256'"
++              : "download() requires either 'integrity' or 'sha256'");
++    }
++    if (hasSha256) {
++      if (sha256.length() != 64) {
++        throw new IllegalArgumentException(
++            "Invalid SHA-256 checksum '" + sha256 + "': expected 64 hexadecimal characters");
++      }
++      byte[] decoded;
++      try {
++        decoded = BaseEncoding.base16().lowerCase().decode(Ascii.toLowerCase(sha256));
++      } catch (IllegalArgumentException e) {
++        throw new IllegalArgumentException("Invalid SHA-256 checksum '" + sha256 + "'", e);
++      }
++      return "sha256-" + Base64.getEncoder().encodeToString(decoded);
++    }
++
++    String prefix;
++    int expectedBytes;
++    if (integrity.startsWith("sha1-")) {
++      prefix = "sha1-";
++      expectedBytes = 20;
++    } else if (integrity.startsWith("sha256-")) {
++      prefix = "sha256-";
++      expectedBytes = 32;
++    } else if (integrity.startsWith("sha384-")) {
++      prefix = "sha384-";
++      expectedBytes = 48;
++    } else if (integrity.startsWith("sha512-")) {
++      prefix = "sha512-";
++      expectedBytes = 64;
++    } else if (integrity.startsWith("blake3-")) {
++      prefix = "blake3-";
++      expectedBytes = 32;
++    } else {
++      throw new IllegalArgumentException(
++          "Unsupported integrity algorithm: '"
++              + integrity
++              + "' (expected sha1-, sha256-, sha384-, sha512-, or blake3-)");
++    }
++
++    byte[] decoded;
++    try {
++      decoded = Base64.getDecoder().decode(integrity.substring(prefix.length()));
++    } catch (IllegalArgumentException e) {
++      throw new IllegalArgumentException("Invalid SRI integrity '" + integrity + "'", e);
++    }
++    if (decoded.length != expectedBytes) {
++      throw new IllegalArgumentException(
++          "Invalid SRI integrity '"
++              + integrity
++              + "': expected "
++              + expectedBytes
++              + " bytes, got "
++              + decoded.length);
++    }
++    return prefix + Base64.getEncoder().encodeToString(decoded);
++  }
++
++  /** Parses and validates mirror URLs (must be non-empty and use http, https, or file). */
++  public static ImmutableList<URI> parseUrls(List<String> rawUrls) {
++    if (rawUrls.isEmpty()) {
++      throw new IllegalArgumentException("download() requires at least one URL");
++    }
++    ImmutableList.Builder<URI> result = ImmutableList.builderWithExpectedSize(rawUrls.size());
++    for (String rawUrl : rawUrls) {
++      URI uri;
++      try {
++        uri = new URI(rawUrl);
++      } catch (URISyntaxException e) {
++        throw new IllegalArgumentException("Invalid URL '" + rawUrl + "': " + e.getMessage(), e);
++      }
++      String scheme = uri.getScheme();
++      if (scheme == null
++          || (!scheme.equalsIgnoreCase("http")
++              && !scheme.equalsIgnoreCase("https")
++              && !scheme.equalsIgnoreCase("file"))) {
++        throw new IllegalArgumentException(
++            "Unsupported URL scheme in '" + rawUrl + "' (expected http, https, or file)");
++      }
++      result.add(uri);
++    }
++    return result.build();
++  }
++
++  public ImmutableList<URI> getUrls() {
++    return urls;
++  }
++
++  public String getIntegrity() {
++    return integrity;
++  }
++
++  public boolean isExecutable() {
++    return isExecutable;
++  }
++
++  public String getCanonicalId() {
++    return canonicalId;
++  }
++
++  public Map<String, List<String>> getHeaders() {
++    return headers;
++  }
++
++  @Override
++  public ActionResult execute(ActionExecutionContext actionExecutionContext)
++      throws ActionExecutionException, InterruptedException {
++    DownloadActionContext downloadContext =
++        actionExecutionContext.getContext(DownloadActionContext.class);
++    if (downloadContext == null) {
++      throw ActionExecutionException.fromExecException(
++          new EnvironmentalExecException(
++              FailureDetail.newBuilder()
++                  .setMessage("DownloadActionContext is not registered")
++                  .setExecution(Execution.newBuilder().setCode(Code.EXECUTION_UNKNOWN))
++                  .build()),
++          this);
++    }
++    try {
++      downloadContext.download(this, actionExecutionContext);
++      return ActionResult.EMPTY;
++    } catch (ExecException e) {
++      throw ActionExecutionException.fromExecException(e, this);
++    }
++  }
++
++  @Override
++  protected void computeKey(
++      ActionKeyContext actionKeyContext,
++      @Nullable InputMetadataProvider inputMetadataProvider,
++      Fingerprint fp) {
++    fp.addString(GUID)
++        .addString(integrity)
++        .addBoolean(isExecutable)
++        .addString(canonicalId);
++  }
++
++  @Override
++  public String describeKey() {
++    return String.format(
++        "%s\n  GUID: %s\n  Integrity: %s\n  Make executable: %s\n  Canonical ID: %s\n",
++        getProgressMessage(), GUID, integrity, isExecutable, canonicalId);
++  }
++
++  @Override
++  public String getMnemonic() {
++    return mnemonic;
++  }
++
++  @Override
++  protected String getRawProgressMessage() {
++    return progressMessage != null
++        ? progressMessage
++        : "Downloading " + getPrimaryOutput().prettyPrint();
++  }
++
++  @Override
++  public ImmutableMap<String, String> getExecProperties() {
++    return ImmutableMap.of();
++  }
++}
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadActionContext.java b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadActionContext.java
+new file mode 100644
+index 0000000..6a4ed7a
+--- /dev/null
++++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadActionContext.java
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.analysis.actions;
++
++import com.google.devtools.build.lib.actions.ActionContext;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.ExecException;
++
++/** The action context for executing {@link DownloadAction} instances. */
++public interface DownloadActionContext extends ActionContext {
++
++  /** Downloads the pinned output of {@code action}. */
++  void download(DownloadAction action, ActionExecutionContext actionExecutionContext)
++      throws InterruptedException, ExecException;
++}
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/starlark/StarlarkActionFactory.java b/src/main/java/com/google/devtools/build/lib/analysis/starlark/StarlarkActionFactory.java
+index 8f2bbdf..4241205 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/starlark/StarlarkActionFactory.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/starlark/StarlarkActionFactory.java
+@@ -45,6 +45,7 @@ import com.google.devtools.build.lib.analysis.RuleContext;
+ import com.google.devtools.build.lib.analysis.ShToolchain;
+ import com.google.devtools.build.lib.analysis.actions.AbstractFileWriteAction;
+ import com.google.devtools.build.lib.analysis.actions.BuildInfoFileWriteAction;
++import com.google.devtools.build.lib.analysis.actions.DownloadAction;
+ import com.google.devtools.build.lib.analysis.actions.FileWriteAction;
+ import com.google.devtools.build.lib.analysis.actions.ParameterFileWriteAction;
+ import com.google.devtools.build.lib.analysis.actions.PathMappers;
+@@ -80,6 +81,7 @@ import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
+ import com.google.protobuf.GeneratedMessage;
++import java.net.URI;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Arrays;
+ import java.util.HashSet;
+@@ -402,6 +404,78 @@ public class StarlarkActionFactory implements StarlarkActionFactoryApi {
+     registerAction(action);
+   }
+ 
++  @Override
++  public void download(
++      FileApi output,
++      Object url,
++      String integrity,
++      String sha256,
++      Boolean isExecutable,
++      String canonicalId,
++      Dict<?, ?> headersUnchecked,
++      Object mnemonicUnchecked,
++      Object progressMessageUnchecked)
++      throws EvalException {
++    context.checkMutable("actions.download");
++    RuleContext ruleContext = getRuleContext();
++
++    Artifact outputArtifact = (Artifact) output;
++    if (outputArtifact.isDirectory()) {
++      throw Starlark.errorf("for 'output', got a directory, want a regular file");
++    }
++    if (outputArtifact.isSymlink()) {
++      throw Starlark.errorf("for 'output', got a symlink, want a regular file");
++    }
++
++    List<String> rawUrls;
++    if (url instanceof String singleUrl) {
++      rawUrls = ImmutableList.of(singleUrl);
++    } else {
++      rawUrls = Sequence.cast(url, String.class, "url");
++    }
++
++    ImmutableList<URI> parsedUrls;
++    String normalizedIntegrity;
++    try {
++      parsedUrls = DownloadAction.parseUrls(rawUrls);
++      normalizedIntegrity = DownloadAction.normalizeIntegrity(sha256, integrity);
++    } catch (IllegalArgumentException e) {
++      throw Starlark.errorf("%s", e.getMessage());
++    }
++
++    ImmutableMap.Builder<String, List<String>> headersBuilder = ImmutableMap.builder();
++    for (Map.Entry<String, Object> entry :
++        Dict.cast(headersUnchecked, String.class, Object.class, "headers").entrySet()) {
++      Object value = entry.getValue();
++      if (value instanceof String str) {
++        headersBuilder.put(entry.getKey(), ImmutableList.of(str));
++      } else if (value instanceof Sequence<?> seq) {
++        headersBuilder.put(
++            entry.getKey(), ImmutableList.copyOf(Sequence.cast(seq, String.class, "headers")));
++      } else {
++        throw Starlark.errorf(
++            "for header '%s', got %s, want string or sequence of strings",
++            entry.getKey(), Starlark.type(value));
++      }
++    }
++
++    String mnemonic = getMnemonic(mnemonicUnchecked, DownloadAction.MNEMONIC);
++    String progressMessage =
++        progressMessageUnchecked != Starlark.NONE ? (String) progressMessageUnchecked : null;
++
++    registerAction(
++        new DownloadAction(
++            ruleContext.getActionOwner(),
++            outputArtifact,
++            parsedUrls,
++            normalizedIntegrity,
++            isExecutable,
++            canonicalId,
++            headersBuilder.buildOrThrow(),
++            mnemonic,
++            progressMessage));
++  }
++
+   @Override
+   public void run(
+       Sequence<?> outputs,
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/BUILD b/src/main/java/com/google/devtools/build/lib/bazel/BUILD
+index f4690bf..834e52b 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/bazel/BUILD
+@@ -26,10 +26,15 @@ java_library(
+     srcs = [
+         "BazelRepositoryModule.java",
+         "CacheHitReportingModule.java",
++        "DownloadActionStrategy.java",
+     ],
+     deps = [
++        "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
+         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
+         "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
++        "//src/main/java/com/google/devtools/build/lib/analysis/actions:download_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+         "//src/main/java/com/google/devtools/build/lib/authandtls",
+         "//src/main/java/com/google/devtools/build/lib/authandtls:grpc",
+@@ -53,9 +58,11 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/bazel/repository/cache:events",
+         "//src/main/java/com/google/devtools/build/lib/bazel/repository/downloader",
+         "//src/main/java/com/google/devtools/build/lib/bazel/repository/starlark",
++        "//src/main/java/com/google/devtools/build/lib/buildtool:build_request",
+         "//src/main/java/com/google/devtools/build/lib/clock",
+         "//src/main/java/com/google/devtools/build/lib/cmdline",
+         "//src/main/java/com/google/devtools/build/lib/events",
++        "//src/main/java/com/google/devtools/build/lib/exec:module_action_context_registry",
+         "//src/main/java/com/google/devtools/build/lib/pkgcache:package_options",
+         "//src/main/java/com/google/devtools/build/lib/profiler",
+         "//src/main/java/com/google/devtools/build/lib/remote:remote_external_overlay_file_system",
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/BazelRepositoryModule.java b/src/main/java/com/google/devtools/build/lib/bazel/BazelRepositoryModule.java
+index bb25cc2..b724750 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/BazelRepositoryModule.java
++++ b/src/main/java/com/google/devtools/build/lib/bazel/BazelRepositoryModule.java
+@@ -29,6 +29,7 @@ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Maps;
+ import com.google.devtools.build.lib.analysis.BlazeDirectories;
+ import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
++import com.google.devtools.build.lib.analysis.actions.DownloadActionContext;
+ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
+ import com.google.devtools.build.lib.authandtls.AuthAndTLSOptions;
+ import com.google.devtools.build.lib.authandtls.GoogleAuthUtils;
+@@ -76,9 +77,11 @@ import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager
+ import com.google.devtools.build.lib.bazel.repository.downloader.UrlRewriter;
+ import com.google.devtools.build.lib.bazel.repository.downloader.UrlRewriterParseException;
+ import com.google.devtools.build.lib.bazel.repository.starlark.StarlarkRepositoryModule;
++import com.google.devtools.build.lib.buildtool.BuildRequest;
+ import com.google.devtools.build.lib.clock.Clock;
+ import com.google.devtools.build.lib.cmdline.LabelConstants;
+ import com.google.devtools.build.lib.events.Event;
++import com.google.devtools.build.lib.exec.ModuleActionContextRegistry;
+ import com.google.devtools.build.lib.pkgcache.PackageOptions;
+ import com.google.devtools.build.lib.profiler.Profiler;
+ import com.google.devtools.build.lib.profiler.ProfilerTask;
+@@ -169,6 +172,7 @@ public class BazelRepositoryModule extends BlazeModule {
+   private final VendorCommand vendorCommand = new VendorCommand(nonstrictRepoEnvSupplier);
+ 
+   @Nullable private CredentialModule credentialModule;
++  @Nullable private DownloadManager downloadManager;
+ 
+   private ImmutableMap<String, NonRegistryOverride> builtinModules = null;
+ 
+@@ -283,6 +287,7 @@ public class BazelRepositoryModule extends BlazeModule {
+             env.getDownloaderDelegate(),
+             env.getHttpDownloader(),
+             env.getReporter());
++    this.downloadManager = downloadManager;
+     this.repositoryFetchFunction.setDownloadManager(downloadManager);
+     this.moduleFileFunction.setDownloadManager(downloadManager);
+     this.repoSpecFunction.setDownloadManager(downloadManager);
+@@ -804,8 +809,21 @@ public class BazelRepositoryModule extends BlazeModule {
+     return env.getDirectories().getWorkspace().getRelative(path);
+   }
+ 
++  @Override
++  public void registerActionContexts(
++      ModuleActionContextRegistry.Builder registryBuilder,
++      CommandEnvironment env,
++      BuildRequest buildRequest) {
++    if (downloadManager != null) {
++      registryBuilder.register(
++          DownloadActionContext.class,
++          new DownloadActionStrategy(downloadManager, env.getClientEnv()));
++    }
++  }
++
+   @Override
+   public void afterCommand() throws AbruptExitException {
++    this.downloadManager = null;
+     // The lock isn't held if beforeCommand rejected the repo contents cache path.
+     if (repositoryCache.getRepoContentsCache().holdsSharedLock()) {
+       try {
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/DownloadActionStrategy.java b/src/main/java/com/google/devtools/build/lib/bazel/DownloadActionStrategy.java
+new file mode 100644
+index 0000000..1568f24
+--- /dev/null
++++ b/src/main/java/com/google/devtools/build/lib/bazel/DownloadActionStrategy.java
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.bazel;
++
++import static com.google.common.base.Preconditions.checkNotNull;
++
++import com.google.common.collect.ImmutableMap;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.EnvironmentalExecException;
++import com.google.devtools.build.lib.actions.ExecException;
++import com.google.devtools.build.lib.actions.RunningActionEvent;
++import com.google.devtools.build.lib.analysis.actions.DownloadAction;
++import com.google.devtools.build.lib.analysis.actions.DownloadActionContext;
++import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
++import com.google.devtools.build.lib.bazel.repository.downloader.Checksum.InvalidChecksumException;
++import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
++import com.google.devtools.build.lib.profiler.Profiler;
++import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
++import com.google.devtools.build.lib.vfs.Path;
++import java.io.IOException;
++import java.util.Map;
++import java.util.Optional;
++
++/** Executes {@link DownloadAction} using Bazel's {@link DownloadManager} and repository cache. */
++public final class DownloadActionStrategy implements DownloadActionContext {
++  private final DownloadManager downloadManager;
++  private final Map<String, String> clientEnv;
++
++  public DownloadActionStrategy(DownloadManager downloadManager, Map<String, String> clientEnv) {
++    this.downloadManager = checkNotNull(downloadManager);
++    this.clientEnv = checkNotNull(clientEnv);
++  }
++
++  @Override
++  public void download(DownloadAction action, ActionExecutionContext actionExecutionContext)
++      throws InterruptedException, ExecException {
++    actionExecutionContext.getEventHandler().post(new RunningActionEvent(action, "download"));
++    try (var unused = Profiler.instance().profile("DownloadActionStrategy.download")) {
++      Path outputPath = actionExecutionContext.getInputPath(action.getPrimaryOutput());
++      Checksum checksum;
++      try {
++        checksum = Checksum.fromSubresourceIntegrity(action.getIntegrity());
++      } catch (InvalidChecksumException e) {
++        throw new EnvironmentalExecException(new IOException(e), Code.FILE_WRITE_IO_EXCEPTION);
++      }
++      String context =
++          action.getOwner().getLabel() != null
++              ? action.getOwner().getLabel().toString()
++              : action.getPrimaryOutput().getExecPathString();
++      try {
++        // Avoid hardlinking directly from the repository cache so output permission changes
++        // (chmod in ActionOutputMetadataStore or is_executable) and cross-filesystem output bases
++        // cannot corrupt shared cache inodes or fail with EXDEV.
++        downloadManager.download(
++            action.getUrls(),
++            action.getHeaders(),
++            /* authHeaders= */ ImmutableMap.of(),
++            Optional.of(checksum),
++            action.getCanonicalId(),
++            /* type= */ Optional.empty(),
++            outputPath,
++            clientEnv,
++            context,
++            /* mayHardlink= */ false);
++        if (action.isExecutable()) {
++          outputPath.setExecutable(true);
++        }
++      } catch (IOException e) {
++        throw new EnvironmentalExecException(e, Code.FILE_WRITE_IO_EXCEPTION);
++      }
++    }
++  }
++}
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/repository/downloader/DownloadManager.java b/src/main/java/com/google/devtools/build/lib/bazel/repository/downloader/DownloadManager.java
+index 7fe923c..61c8cfb 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/repository/downloader/DownloadManager.java
++++ b/src/main/java/com/google/devtools/build/lib/bazel/repository/downloader/DownloadManager.java
+@@ -122,6 +122,33 @@ public class DownloadManager {
+     this.credentialFactory = credentialFactory;
+   }
+ 
++  public Path download(
++      List<URI> originalUrls,
++      Map<String, List<String>> headers,
++      Map<URI, Map<String, List<String>>> authHeaders,
++      Optional<Checksum> checksum,
++      String canonicalId,
++      Optional<String> type,
++      Path output,
++      Map<String, String> clientEnv,
++      String context,
++      boolean mayHardlink)
++      throws IOException, InterruptedException {
++    try (SilentCloseable c = Profiler.instance().profile("fetching: " + context)) {
++      return downloadInExecutor(
++          originalUrls,
++          headers,
++          authHeaders,
++          checksum,
++          canonicalId,
++          type,
++          output,
++          clientEnv,
++          context,
++          mayHardlink);
++    }
++  }
++
+   public Future<Path> startDownload(
+       ExecutorService executorService,
+       List<URI> originalUrls,
+diff --git a/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java b/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
+index 6bd0048..617b58a 100644
+--- a/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
++++ b/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
+@@ -398,6 +398,91 @@ This function must be top-level, i.e. lambdas and nested functions are not allow
+       Object executionRequirementsUnchecked)
+       throws EvalException, InterruptedException;
+ 
++  @StarlarkMethod(
++      name = "download",
++      doc =
++          "Creates an action that downloads a checksum-pinned file using Bazel's downloader and"
++              + " repository download cache. Exactly one of <code>integrity</code> or"
++              + " <code>sha256</code> must be specified. Because the output is verified against"
++              + " the checksum, the action key depends only on the checksum, executable bit, and"
++              + " optional <code>canonical_id</code>, never on any tool executable or mirror URL.",
++      parameters = {
++        @Param(name = "output", doc = "The output file.", named = true),
++        @Param(
++            name = "url",
++            allowedTypes = {
++              @ParamType(type = String.class),
++              @ParamType(type = Sequence.class, generic1 = String.class),
++            },
++            doc = "A URL or list of mirror URLs referencing the same file.",
++            named = true),
++        @Param(
++            name = "integrity",
++            defaultValue = "''",
++            named = true,
++            positional = false,
++            doc =
++                "Expected checksum of the downloaded file in Subresource Integrity format"
++                    + " (sha1-, sha256-, sha384-, sha512-, or blake3-)."),
++        @Param(
++            name = "sha256",
++            defaultValue = "''",
++            named = true,
++            positional = false,
++            doc = "Expected hexadecimal SHA-256 checksum of the downloaded file."),
++        @Param(
++            name = "is_executable",
++            defaultValue = "False",
++            named = true,
++            positional = false,
++            doc = "Whether the downloaded output file should be marked executable."),
++        @Param(
++            name = "canonical_id",
++            defaultValue = "''",
++            named = true,
++            positional = false,
++            doc =
++                "If set, restricts repository cache hits to entries stored with the same"
++                    + " canonical id."),
++        @Param(
++            name = "headers",
++            defaultValue = "{}",
++            named = true,
++            positional = false,
++            doc = "Optional HTTP headers to send with download requests."),
++        @Param(
++            name = "mnemonic",
++            allowedTypes = {
++              @ParamType(type = String.class),
++              @ParamType(type = NoneType.class),
++            },
++            defaultValue = "None",
++            named = true,
++            positional = false,
++            doc = "A one-word description of the action; defaults to 'Download'."),
++        @Param(
++            name = "progress_message",
++            allowedTypes = {
++              @ParamType(type = String.class),
++              @ParamType(type = NoneType.class),
++            },
++            defaultValue = "None",
++            named = true,
++            positional = false,
++            doc = "Progress message to show to the user while downloading."),
++      })
++  void download(
++      FileApi output,
++      Object url,
++      String integrity,
++      String sha256,
++      Boolean isExecutable,
++      String canonicalId,
++      Dict<?, ?> headersUnchecked,
++      Object mnemonicUnchecked,
++      Object progressMessageUnchecked)
++      throws EvalException;
++
+   @StarlarkMethod(
+       name = "run",
+       doc =
+diff --git a/src/test/java/com/google/devtools/build/lib/analysis/actions/BUILD b/src/test/java/com/google/devtools/build/lib/analysis/actions/BUILD
+index a599a2c..a889807 100644
+--- a/src/test/java/com/google/devtools/build/lib/analysis/actions/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/analysis/actions/BUILD
+@@ -70,6 +70,26 @@ java_test(
+     ],
+ )
+ 
++java_test(
++    name = "DownloadActionTest",
++    srcs = ["DownloadActionTest.java"],
++    deps = [
++        "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
++        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
++        "//src/main/java/com/google/devtools/build/lib/analysis/actions:download_action",
++        "//src/main/protobuf:failure_details_java_proto",
++        "//src/test/java/com/google/devtools/build/lib/actions/util",
++        "//src/test/java/com/google/devtools/build/lib/analysis/util",
++        "//third_party/java/guava:collect",
++        "//third_party/java/guava:hash",
++        "//third_party/java/junit",
++        "//third_party/java/mockito",
++        "//third_party/java/truth",
++    ],
++)
++
+ java_library(
+     name = "FileWriteActionTestCase",
+     srcs = ["FileWriteActionTestCase.java"],
+diff --git a/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java b/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java
+new file mode 100644
+index 0000000..c8ff1a8
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java
+@@ -0,0 +1,290 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.analysis.actions;
++
++import static com.google.common.truth.Truth.assertThat;
++import static org.junit.Assert.assertThrows;
++import static org.mockito.Mockito.doThrow;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.hash.Hashing;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.ActionExecutionException;
++import com.google.devtools.build.lib.actions.ActionKeyContext;
++import com.google.devtools.build.lib.actions.ActionResult;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.EnvironmentalExecException;
++import com.google.devtools.build.lib.actions.ExecException;
++import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
++import com.google.devtools.build.lib.analysis.ConfiguredTarget;
++import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
++import com.google.devtools.build.lib.server.FailureDetails.Execution;
++import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
++import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.Base64;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Unit tests for {@link DownloadAction} and {@code ctx.actions.download}. */
++@RunWith(JUnit4.class)
++public final class DownloadActionTest extends BuildViewTestCase {
++
++  private static final byte[] PAYLOAD = "hello download".getBytes(StandardCharsets.UTF_8);
++  private static final String SHA256_HEX = Hashing.sha256().hashBytes(PAYLOAD).toString();
++  private static final String SHA256_SRI =
++      "sha256-" + Base64.getEncoder().encodeToString(Hashing.sha256().hashBytes(PAYLOAD).asBytes());
++  private static final String SHA512_SRI =
++      "sha512-" + Base64.getEncoder().encodeToString(Hashing.sha512().hashBytes(PAYLOAD).asBytes());
++
++  @Test
++  public void starlarkDownload_createsActionWithNormalizedIntegrityAndNoInputs() throws Exception {
++    scratch.file(
++        "test/defs.bzl",
++        """
++        def _impl(ctx):
++            out = ctx.actions.declare_file(ctx.attr.out_name)
++            ctx.actions.download(
++                output = out,
++                url = ctx.attr.urls,
++                integrity = ctx.attr.integrity,
++                sha256 = ctx.attr.sha256,
++                is_executable = ctx.attr.is_executable,
++                canonical_id = ctx.attr.canonical_id,
++                headers = {"X-Single": "a", "X-Multi": ["b", "c"]},
++                mnemonic = ctx.attr.mnemonic or None,
++                progress_message = ctx.attr.progress_message or None,
++            )
++            return [DefaultInfo(files = depset([out]))]
++
++        dl = rule(
++            implementation = _impl,
++            attrs = {
++                "out_name": attr.string(default = "file.bin"),
++                "urls": attr.string_list(mandatory = True),
++                "integrity": attr.string(),
++                "sha256": attr.string(),
++                "is_executable": attr.bool(),
++                "canonical_id": attr.string(),
++                "mnemonic": attr.string(),
++                "progress_message": attr.string(),
++            },
++        )
++        """);
++    scratch.file(
++        "test/BUILD",
++        String.format(
++            """
++            load(":defs.bzl", "dl")
++            dl(
++                name = "by_sri",
++                urls = ["https://mirror1.example/a.tgz", "https://mirror2.example/a.tgz"],
++                integrity = "%s",
++                mnemonic = "CustomDownload",
++                progress_message = "Fetching a.tgz",
++            )
++            dl(
++                name = "by_hex",
++                out_name = "file2.bin",
++                urls = ["https://other.example/different-path.tgz"],
++                sha256 = "%s",
++            )
++            dl(
++                name = "by_sha512",
++                out_name = "file3.bin",
++                urls = ["https://mirror1.example/a.tgz"],
++                integrity = "%s",
++                is_executable = True,
++                canonical_id = "cid-1",
++            )
++            """,
++            SHA256_SRI, SHA256_HEX.toUpperCase(), SHA512_SRI));
++
++    ConfiguredTarget bySri = getConfiguredTarget("//test:by_sri");
++    ConfiguredTarget byHex = getConfiguredTarget("//test:by_hex");
++    ConfiguredTarget bySha512 = getConfiguredTarget("//test:by_sha512");
++
++    DownloadAction a1 = (DownloadAction) getGeneratingAction(getFilesToBuild(bySri).getSingleton());
++    DownloadAction a2 = (DownloadAction) getGeneratingAction(getFilesToBuild(byHex).getSingleton());
++    DownloadAction a3 =
++        (DownloadAction) getGeneratingAction(getFilesToBuild(bySha512).getSingleton());
++
++    assertThat(a1.getInputs().toList()).isEmpty();
++    assertThat(a1.getExecProperties()).isEmpty();
++    assertThat(a1.getMnemonic()).isEqualTo("CustomDownload");
++    assertThat(a1.getProgressMessage()).isEqualTo("Fetching a.tgz");
++    assertThat(a1.getUrls())
++        .containsExactly(
++            URI.create("https://mirror1.example/a.tgz"),
++            URI.create("https://mirror2.example/a.tgz"))
++        .inOrder();
++    assertThat(a1.getHeaders())
++        .containsExactly("X-Single", ImmutableList.of("a"), "X-Multi", ImmutableList.of("b", "c"));
++    assertThat(a1.getIntegrity()).isEqualTo(SHA256_SRI);
++    assertThat(a2.getIntegrity()).isEqualTo(SHA256_SRI);
++    assertThat(a2.getMnemonic()).isEqualTo(DownloadAction.MNEMONIC);
++
++    // Same checksum via hex sha256 vs SRI integrity and different URLs produce the exact same key.
++    ActionKeyContext keyContext = new ActionKeyContext();
++    assertThat(a1.getKey(keyContext, /* inputMetadataProvider= */ null))
++        .isEqualTo(a2.getKey(keyContext, /* inputMetadataProvider= */ null));
++
++    // Different integrity / executable / canonical_id produce a different key.
++    assertThat(a3.getKey(keyContext, /* inputMetadataProvider= */ null))
++        .isNotEqualTo(a1.getKey(keyContext, /* inputMetadataProvider= */ null));
++    assertThat(a3.isExecutable()).isTrue();
++    assertThat(a3.getCanonicalId()).isEqualTo("cid-1");
++  }
++
++  @Test
++  public void starlarkDownload_singleUrlStringSupported() throws Exception {
++    scratch.file(
++        "single/defs.bzl",
++        String.format(
++            """
++            def _impl(ctx):
++                out = ctx.actions.declare_file("a.bin")
++                ctx.actions.download(
++                    output = out,
++                    url = "https://example.org/a.bin",
++                    integrity = "%s",
++                )
++                return [DefaultInfo(files = depset([out]))]
++            dl = rule(implementation = _impl)
++            """,
++            SHA256_SRI));
++    scratch.file("single/BUILD", "load(':defs.bzl', 'dl')\ndl(name = 't')");
++
++    DownloadAction action =
++        (DownloadAction)
++            getGeneratingAction(getFilesToBuild(getConfiguredTarget("//single:t")).getSingleton());
++    assertThat(action.getUrls()).containsExactly(URI.create("https://example.org/a.bin"));
++  }
++
++  @Test
++  public void starlarkDownload_rejectsInvalidParameters() throws Exception {
++    scratch.file(
++        "bad/defs.bzl",
++        """
++        def _impl(ctx):
++            if ctx.attr.dir_out:
++                out = ctx.actions.declare_directory("d")
++            elif ctx.attr.symlink_out:
++                out = ctx.actions.declare_symlink("s")
++            else:
++                out = ctx.actions.declare_file("f")
++            ctx.actions.download(
++                output = out,
++                url = ctx.attr.urls,
++                integrity = ctx.attr.integrity,
++                sha256 = ctx.attr.sha256,
++            )
++            return [DefaultInfo(files = depset([out]))]
++        dl = rule(
++            implementation = _impl,
++            attrs = {
++                "urls": attr.string_list(),
++                "integrity": attr.string(),
++                "sha256": attr.string(),
++                "dir_out": attr.bool(),
++                "symlink_out": attr.bool(),
++            },
++        )
++        """);
++    scratch.file(
++        "bad/BUILD",
++        String.format(
++            """
++            load(":defs.bzl", "dl")
++            dl(name = "no_hash", urls = ["https://example.org/a"])
++            dl(name = "both_hashes", urls = ["https://example.org/a"], integrity = "%s", sha256 = "%s")
++            dl(name = "bad_sri", urls = ["https://example.org/a"], integrity = "md5-AAAA")
++            dl(name = "bad_sha256", urls = ["https://example.org/a"], sha256 = "abcd")
++            dl(name = "empty_urls", urls = [], integrity = "%s")
++            dl(name = "bad_scheme", urls = ["ftp://example.org/a"], integrity = "%s")
++            dl(name = "dir_out", urls = ["https://example.org/a"], integrity = "%s", dir_out = True)
++            dl(name = "symlink_out", urls = ["https://example.org/a"], integrity = "%s", symlink_out = True)
++            """,
++            SHA256_SRI, SHA256_HEX, SHA256_SRI, SHA256_SRI, SHA256_SRI, SHA256_SRI));
++
++    checkError("//bad:no_hash", "requires either 'integrity' or 'sha256'");
++    checkError("//bad:both_hashes", "accepts only one of 'integrity' or 'sha256'");
++    checkError("//bad:bad_sri", "Unsupported integrity algorithm");
++    checkError("//bad:bad_sha256", "Invalid SHA-256 checksum");
++    checkError("//bad:empty_urls", "requires at least one URL");
++    checkError("//bad:bad_scheme", "Unsupported URL scheme");
++    checkError("//bad:dir_out", "got a directory, want a regular file");
++    checkError("//bad:symlink_out", "got a symlink, want a regular file");
++  }
++
++  @Test
++  public void execute_delegatesToDownloadActionContext() throws Exception {
++    Artifact output = getBinArtifactWithNoOwner("downloaded.bin");
++    DownloadAction action =
++        new DownloadAction(
++            ActionsTestUtil.NULL_ACTION_OWNER,
++            output,
++            ImmutableList.of(URI.create("https://example.org/downloaded.bin")),
++            SHA256_SRI,
++            /* isExecutable= */ false,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++    DownloadActionContext downloadContext = mock(DownloadActionContext.class);
++    ActionExecutionContext ctx = mock(ActionExecutionContext.class);
++    when(ctx.getContext(DownloadActionContext.class)).thenReturn(downloadContext);
++
++    ActionResult result = action.execute(ctx);
++
++    assertThat(result).isEqualTo(ActionResult.EMPTY);
++    verify(downloadContext).download(action, ctx);
++  }
++
++  @Test
++  public void execute_propagatesExecException() throws Exception {
++    Artifact output = getBinArtifactWithNoOwner("failed.bin");
++    DownloadAction action =
++        new DownloadAction(
++            ActionsTestUtil.NULL_ACTION_OWNER,
++            output,
++            ImmutableList.of(URI.create("https://example.org/failed.bin")),
++            SHA256_SRI,
++            /* isExecutable= */ false,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++    DownloadActionContext downloadContext = mock(DownloadActionContext.class);
++    ActionExecutionContext ctx = mock(ActionExecutionContext.class);
++    when(ctx.getContext(DownloadActionContext.class)).thenReturn(downloadContext);
++    ExecException failure =
++        new EnvironmentalExecException(
++            FailureDetail.newBuilder()
++                .setMessage("boom")
++                .setExecution(Execution.newBuilder().setCode(Code.FILE_WRITE_IO_EXCEPTION))
++                .build());
++    doThrow(failure).when(downloadContext).download(action, ctx);
++
++    ActionExecutionException thrown =
++        assertThrows(ActionExecutionException.class, () -> action.execute(ctx));
++    assertThat(thrown).hasCauseThat().isSameInstanceAs(failure);
++  }
++}
+diff --git a/src/test/java/com/google/devtools/build/lib/bazel/BUILD b/src/test/java/com/google/devtools/build/lib/bazel/BUILD
+index 6e0303d..2e4924f 100644
+--- a/src/test/java/com/google/devtools/build/lib/bazel/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/bazel/BUILD
+@@ -27,3 +27,25 @@ java_test(
+         "//third_party/java/truth",
+     ],
+ )
++
++java_test(
++    name = "DownloadActionStrategyTest",
++    srcs = ["DownloadActionStrategyTest.java"],
++    deps = [
++        "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
++        "//src/main/java/com/google/devtools/build/lib/analysis/actions:download_action",
++        "//src/main/java/com/google/devtools/build/lib/bazel:repository_module",
++        "//src/main/java/com/google/devtools/build/lib/bazel/repository/cache",
++        "//src/main/java/com/google/devtools/build/lib/bazel/repository/downloader",
++        "//src/main/java/com/google/devtools/build/lib/events",
++        "//src/main/java/com/google/devtools/build/lib/vfs",
++        "//src/test/java/com/google/devtools/build/lib/actions/util",
++        "//third_party/java/guava:collect",
++        "//third_party/java/guava:hash",
++        "//third_party/java/junit",
++        "//third_party/java/mockito",
++        "//third_party/java/truth",
++    ],
++)
+diff --git a/src/test/java/com/google/devtools/build/lib/bazel/DownloadActionStrategyTest.java b/src/test/java/com/google/devtools/build/lib/bazel/DownloadActionStrategyTest.java
+new file mode 100644
+index 0000000..04357e4
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/bazel/DownloadActionStrategyTest.java
+@@ -0,0 +1,263 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.bazel;
++
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.devtools.build.lib.actions.util.ActionsTestUtil.NULL_ACTION_OWNER;
++import static org.junit.Assert.assertThrows;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.hash.Hashing;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.ArtifactRoot;
++import com.google.devtools.build.lib.actions.EnvironmentalExecException;
++import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
++import com.google.devtools.build.lib.analysis.actions.DownloadAction;
++import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache;
++import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
++import com.google.devtools.build.lib.bazel.repository.downloader.HttpDownloader;
++import com.google.devtools.build.lib.events.NullEventHandler;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
++import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
++import com.google.devtools.build.lib.vfs.Path;
++import com.sun.net.httpserver.HttpServer;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.Base64;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Execution tests for {@link DownloadActionStrategy}. */
++@RunWith(JUnit4.class)
++public final class DownloadActionStrategyTest {
++
++  @Rule public final TemporaryFolder tempFolder = new TemporaryFolder();
++
++  private FileSystem fs;
++  private Path execRoot;
++  private Path cacheDir;
++  private DownloadCache downloadCache;
++  private DownloadManager downloadManager;
++  private DownloadActionStrategy strategy;
++
++  @Before
++  public void setUp() throws IOException {
++    fs = new JavaIoFileSystem(DigestHashFunction.SHA256);
++    Path root = fs.getPath(tempFolder.getRoot().getAbsolutePath());
++    execRoot = root.getRelative("execroot");
++    execRoot.createDirectoryAndParents();
++    cacheDir = root.getRelative("repo_cache");
++    cacheDir.createDirectoryAndParents();
++
++    downloadCache = new DownloadCache();
++    downloadCache.setPath(cacheDir);
++    downloadCache.setHardlink(true);
++    HttpDownloader httpDownloader = new HttpDownloader();
++    downloadManager =
++        new DownloadManager(
++            downloadCache, httpDownloader, httpDownloader, NullEventHandler.INSTANCE);
++    strategy = new DownloadActionStrategy(downloadManager, ImmutableMap.of());
++  }
++
++  private ActionExecutionContext mockContext(Artifact output, Path outputPath) {
++    ActionExecutionContext ctx = mock(ActionExecutionContext.class);
++    when(ctx.getEventHandler()).thenReturn(NullEventHandler.INSTANCE);
++    when(ctx.getInputPath(output)).thenReturn(outputPath);
++    return ctx;
++  }
++
++  private Artifact binArtifact(String relPath) {
++    ArtifactRoot binRoot =
++        ArtifactRoot.asDerivedRoot(execRoot, ArtifactRoot.RootType.OUTPUT, "bin");
++    return ActionsTestUtil.createArtifact(binRoot, binRoot.getRoot().asPath().getRelative(relPath));
++  }
++
++  @Test
++  public void download_cachesByIntegrityAndServesOfflineAfterSourceRemoved() throws Exception {
++    byte[] payload = "pinned archive bytes".getBytes(StandardCharsets.UTF_8);
++    String sri =
++        "sha256-" + Base64.getEncoder().encodeToString(Hashing.sha256().hashBytes(payload).asBytes());
++    java.nio.file.Path sourceFile = tempFolder.newFile("source.bin").toPath();
++    Files.write(sourceFile, payload);
++    URI sourceUri = sourceFile.toUri();
++
++    Artifact firstOut = binArtifact("first.bin");
++    DownloadAction firstAction =
++        new DownloadAction(
++            NULL_ACTION_OWNER,
++            firstOut,
++            ImmutableList.of(sourceUri),
++            sri,
++            /* isExecutable= */ false,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++
++    strategy.download(firstAction, mockContext(firstOut, firstOut.getPath()));
++    assertThat(FileSystemUtils.readContent(firstOut.getPath())).isEqualTo(payload);
++
++    // Delete the source file and disable network downloads: a second action with a dead URL but
++    // identical integrity must still hit the content-addressed repository cache.
++    Files.delete(sourceFile);
++    downloadManager.setDisableDownload(true);
++
++    Artifact secondOut = binArtifact("second.bin");
++    DownloadAction secondAction =
++        new DownloadAction(
++            NULL_ACTION_OWNER,
++            secondOut,
++            ImmutableList.of(URI.create("http://127.0.0.1:1/unreachable.bin")),
++            sri,
++            /* isExecutable= */ true,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++
++    strategy.download(secondAction, mockContext(secondOut, secondOut.getPath()));
++    assertThat(FileSystemUtils.readContent(secondOut.getPath())).isEqualTo(payload);
++    assertThat(secondOut.getPath().isExecutable()).isTrue();
++    // Executable bit on output must not mutate the cached copy (no hardlink sharing).
++    Path cachedFile =
++        cacheDir
++            .getRelative("sha256")
++            .getRelative(Hashing.sha256().hashBytes(payload).toString())
++            .getRelative(DownloadCache.DEFAULT_CACHE_FILENAME);
++    assertThat(cachedFile.isExecutable()).isFalse();
++  }
++
++  @Test
++  public void download_checksumMismatchFailsWithoutLeavingOutput() throws Exception {
++    byte[] actual = "corrupt bytes".getBytes(StandardCharsets.UTF_8);
++    byte[] expected = "expected bytes".getBytes(StandardCharsets.UTF_8);
++    String wrongSri =
++        "sha512-"
++            + Base64.getEncoder().encodeToString(Hashing.sha512().hashBytes(expected).asBytes());
++    java.nio.file.Path sourceFile = tempFolder.newFile("corrupt.bin").toPath();
++    Files.write(sourceFile, actual);
++
++    Artifact output = binArtifact("corrupt_out.bin");
++    DownloadAction action =
++        new DownloadAction(
++            NULL_ACTION_OWNER,
++            output,
++            ImmutableList.of(sourceFile.toUri()),
++            wrongSri,
++            /* isExecutable= */ false,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++
++    assertThrows(
++        EnvironmentalExecException.class,
++        () -> strategy.download(action, mockContext(output, output.getPath())));
++    assertThat(output.getPath().exists()).isFalse();
++  }
++
++  @Test
++  public void download_offlineCacheMissFails() throws Exception {
++    byte[] payload = "never cached".getBytes(StandardCharsets.UTF_8);
++    String sri =
++        "sha256-" + Base64.getEncoder().encodeToString(Hashing.sha256().hashBytes(payload).asBytes());
++    java.nio.file.Path sourceFile = tempFolder.newFile("offline.bin").toPath();
++    Files.write(sourceFile, payload);
++    downloadManager.setDisableDownload(true);
++
++    Artifact output = binArtifact("offline_out.bin");
++    DownloadAction action =
++        new DownloadAction(
++            NULL_ACTION_OWNER,
++            output,
++            ImmutableList.of(sourceFile.toUri()),
++            sri,
++            /* isExecutable= */ false,
++            /* canonicalId= */ "",
++            ImmutableMap.of(),
++            DownloadAction.MNEMONIC,
++            /* progressMessage= */ null);
++
++    EnvironmentalExecException thrown =
++        assertThrows(
++            EnvironmentalExecException.class,
++            () -> strategy.download(action, mockContext(output, output.getPath())));
++    assertThat(thrown).hasMessageThat().contains("download is disabled");
++    assertThat(output.getPath().exists()).isFalse();
++  }
++
++  @Test
++  public void download_httpMirrorFallbackAndCustomHeaders() throws Exception {
++    byte[] payload = "from-mirror-2".getBytes(StandardCharsets.UTF_8);
++    String sri =
++        "sha512-"
++            + Base64.getEncoder().encodeToString(Hashing.sha512().hashBytes(payload).asBytes());
++    AtomicReference<String> seenHeader = new AtomicReference<>();
++    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++    server.createContext(
++        "/missing",
++        exchange -> {
++          exchange.sendResponseHeaders(404, -1);
++          exchange.close();
++        });
++    server.createContext(
++        "/good",
++        exchange -> {
++          seenHeader.set(exchange.getRequestHeaders().getFirst("X-Custom-Token"));
++          exchange.sendResponseHeaders(200, payload.length);
++          try (OutputStream os = exchange.getResponseBody()) {
++            os.write(payload);
++          }
++        });
++    server.start();
++    try {
++      int port = server.getAddress().getPort();
++      Artifact output = binArtifact("mirror_out.bin");
++      DownloadAction action =
++          new DownloadAction(
++              NULL_ACTION_OWNER,
++              output,
++              ImmutableList.of(
++                  URI.create("http://127.0.0.1:" + port + "/missing"),
++                  URI.create("http://127.0.0.1:" + port + "/good")),
++              sri,
++              /* isExecutable= */ false,
++              /* canonicalId= */ "",
++              ImmutableMap.of("X-Custom-Token", ImmutableList.of("secret-42")),
++              DownloadAction.MNEMONIC,
++              /* progressMessage= */ null);
++
++      strategy.download(action, mockContext(output, output.getPath()));
++      assertThat(FileSystemUtils.readContent(output.getPath())).isEqualTo(payload);
++      assertThat(seenHeader.get()).isEqualTo("secret-42");
++    } finally {
++      server.stop(0);
++    }
++  }
++}
