@@ -55,7 +55,7 @@ index e279a50..3a457a2 100644
          "//third_party/java/guava:base",
          "//third_party/java/guava:collect",
 diff --git a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
-index 7359d59..a09cec6 100644
+index 6619851..38c324f 100644
 --- a/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
 +++ b/src/main/java/com/google/devtools/build/lib/sandbox/LinuxSandboxedSpawnRunner.java
 @@ -19,6 +19,7 @@ import static com.google.devtools.build.lib.sandbox.LinuxSandboxCommandLineBuild
@@ -121,7 +121,7 @@ index 7359d59..a09cec6 100644
              .setUseFakeHostname(getSandboxOptions().getSandboxFakeHostname())
              .setEnablePseudoterminal(getSandboxOptions().getSandboxExplicitPseudoterminal())
              .setCreateNetworkNamespace(createNetworkNamespace ? getNetworkNamespace() : NO_NETNS)
-@@ -423,9 +435,15 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+@@ -423,9 +435,16 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
    }
  
    private ImmutableMap<Path, Path> prepareAndGetBindMounts(
@@ -133,16 +133,18 @@ index 7359d59..a09cec6 100644
        throws UserExecException, IOException {
      final SortedMap<Path, Path> userBindMounts = new TreeMap<>();
 +    if (getSandboxOptions().getUseHermetic()) {
-+      addPlatformHermeticRootMounts(spawn, userBindMounts);
++      addPlatformHermeticRootMounts(
++          spawn, userBindMounts, sandboxExecRoot.getParentDirectory().getParentDirectory());
 +    }
      SandboxHelpers.mountAdditionalPaths(
          ImmutableMap.<String, String>builder()
              .putAll(getSandboxOptions().getSandboxAdditionalMounts())
-@@ -484,6 +502,141 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+@@ -484,6 +503,151 @@ final class LinuxSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
          .buildOrThrow();
    }
  
-+  private void addPlatformHermeticRootMounts(Spawn spawn, SortedMap<Path, Path> bindMounts)
++  private void addPlatformHermeticRootMounts(
++      Spawn spawn, SortedMap<Path, Path> bindMounts, Path sandboxPath)
 +      throws UserExecException, IOException {
 +    PlatformInfo platform = spawn.getExecutionPlatform();
 +    if (platform == null) {
@@ -157,7 +159,7 @@ index 7359d59..a09cec6 100644
 +    if (repoFrag.isAbsolute()
 +        || repoFrag.containsUplevelReferences()
 +        || repoFrag.segmentCount() != 1
-+        || rootRepo.equals(".")) {
++        || !rootRepo.equals(repoFrag.getPathString())) {
 +      throw bindMountFailure(
 +          String.format(
 +              "Invalid %s '%s' on execution platform %s",
@@ -175,50 +177,55 @@ index 7359d59..a09cec6 100644
 +    if (expectedDigest == null || expectedDigest.isEmpty()) {
 +      expectedDigest = extractSha256Digest(props.get(CONTAINER_IMAGE_PROP));
 +    }
-+    if (expectedDigest != null && !expectedDigest.isEmpty()) {
-+      String digestRel = props.getOrDefault(HERMETIC_ROOT_DIGEST_FILE_PROP, "root.digest");
-+      PathFragment digestFrag = PathFragment.create(digestRel);
-+      if (digestFrag.isAbsolute()
-+          || digestFrag.containsUplevelReferences()
-+          || digestFrag.isEmpty()) {
-+        throw bindMountFailure(
-+            String.format(
-+                "Invalid %s '%s' on execution platform %s",
-+                HERMETIC_ROOT_DIGEST_FILE_PROP, digestRel, platform.label()));
-+      }
-+      Path digestPath = rootDir.getRelative(digestFrag);
-+      if (!digestPath.isFile()) {
-+        throw bindMountFailure(
-+            String.format(
-+                "Hermetic root digest file missing at %s (expected %s for execution platform %s)",
-+                digestPath, expectedDigest, platform.label()));
-+      }
-+      String actualDigest = new String(FileSystemUtils.readContent(digestPath), UTF_8).trim();
-+      if (!expectedDigest.equals(actualDigest)) {
-+        throw bindMountFailure(
-+            String.format(
-+                "Hermetic root digest mismatch at %s: expected %s, found %s (for execution"
-+                    + " platform %s)",
-+                digestPath, expectedDigest, actualDigest, platform.label()));
-+      }
++    if (expectedDigest == null || expectedDigest.isBlank()) {
++      throw bindMountFailure(
++          "Hermetic root " + rootRepo + " requires a digest on platform " + platform.label());
++    }
++    String digestRel = props.getOrDefault(HERMETIC_ROOT_DIGEST_FILE_PROP, "root.digest");
++    PathFragment digestFrag = PathFragment.create(digestRel);
++    if (digestFrag.isAbsolute()
++        || digestFrag.containsUplevelReferences()
++        || digestFrag.isEmpty()
++        || !digestRel.equals(digestFrag.getPathString())) {
++      throw bindMountFailure(
++          String.format(
++              "Invalid %s '%s' on execution platform %s",
++              HERMETIC_ROOT_DIGEST_FILE_PROP, digestRel, platform.label()));
++    }
++    Path digestPath = rootDir.getRelative(digestFrag);
++    if (!digestPath.isFile()) {
++      throw bindMountFailure(
++          String.format(
++              "Hermetic root digest file missing at %s (expected %s for execution platform %s)",
++              digestPath, expectedDigest, platform.label()));
++    }
++    String actualDigest = new String(FileSystemUtils.readContent(digestPath), UTF_8).trim();
++    if (!expectedDigest.equals(actualDigest)) {
++      throw bindMountFailure(
++          String.format(
++              "Hermetic root digest mismatch at %s: expected %s, found %s (for execution"
++                  + " platform %s)",
++              digestPath, expectedDigest, actualDigest, platform.label()));
 +    }
 +
 +    String mountsSpec = props.get(HERMETIC_MOUNTS_PROP);
 +    if (mountsSpec == null || mountsSpec.isEmpty()) {
-+      for (String[] pair : new String[][] {{"usr", "/usr"}, {"usr/bin", "/bin"}, {"usr/lib", "/lib"}}) {
-+        Path src = rootDir.getRelative(pair[0]);
-+        if (!src.isDirectory()) {
-+          throw bindMountFailure(
-+              String.format(
-+                  "Hermetic root directory '%s' missing under %s (for execution platform %s)",
-+                  pair[0], rootDir, platform.label()));
++      Path usr = rootDir.getChild("usr");
++      for (String name : ImmutableList.of("bin", "lib")) {
++        if (!usr.getChild(name).isDirectory()) {
++          throw bindMountFailure("Missing usr/" + name + " under " + rootDir);
 +        }
-+        bindMounts.put(fileSystem.getPath(pair[1]), src);
 +      }
-+      for (String[] pair : new String[][] {{"usr/lib64", "/lib64"}, {"etc", "/etc"}}) {
-+        Path src = rootDir.getRelative(pair[0]);
-+        if (src.isDirectory()) {
-+          bindMounts.put(fileSystem.getPath(pair[1]), src);
++      bindMounts.put(fileSystem.getPath("/usr"), usr);
++      Path etc = rootDir.getChild("etc");
++      if (etc.isDirectory()) {
++        bindMounts.put(fileSystem.getPath("/etc"), etc);
++      }
++      // A separate bind of usr/bin would keep pointing at the lower tree after an overlay
++      // mounts on /usr. Relative links resolve inside the new root, including after pivot_root.
++      for (String name : ImmutableList.of("bin", "sbin", "lib", "lib32", "lib64", "libx32")) {
++        if (usr.getChild(name).isDirectory()) {
++          sandboxPath.getChild(name).createSymbolicLink(PathFragment.create("usr/" + name));
 +        }
 +      }
 +      return;
@@ -242,7 +249,9 @@ index 7359d59..a09cec6 100644
 +          || srcFrag.containsUplevelReferences()
 +          || srcFrag.isEmpty()
 +          || !dstFrag.isAbsolute()
-+          || dstFrag.containsUplevelReferences()) {
++          || dstFrag.containsUplevelReferences()
++          || dstFrag.segmentCount() == 0
++          || !trimmed.equals(srcFrag + ":" + dstFrag)) {
 +        throw bindMountFailure(
 +            String.format(
 +                "Invalid %s entry '%s' on execution platform %s",
@@ -255,7 +264,9 @@ index 7359d59..a09cec6 100644
 +                "Hermetic root mount source '%s' missing under %s (for execution platform %s)",
 +                srcFrag, rootDir, platform.label()));
 +      }
-+      bindMounts.put(fileSystem.getPath(dstFrag), src);
++      if (bindMounts.put(fileSystem.getPath(dstFrag), src) != null) {
++        throw bindMountFailure("Duplicate mount destination " + dstFrag);
++      }
 +    }
 +  }
 +
@@ -295,8 +306,23 @@ index 1be9c5c..faf19d6 100644
          "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
          "//src/main/protobuf:failure_details_java_proto",
          "//third_party/java/error_prone:annotations",
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/PlatformLookupUtil.java b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/PlatformLookupUtil.java
+index 162c4ca..2262f08 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/PlatformLookupUtil.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/PlatformLookupUtil.java
+@@ -181,6 +181,10 @@ public class PlatformLookupUtil {
+               "Target %s was referenced as a platform, but does not provide PlatformInfo", label));
+     }
+ 
++    public InvalidPlatformException(Label label, String error) {
++      super(formatError(label, error));
++    }
++
+     public InvalidPlatformException(Label label, ConfiguredValueCreationException e) {
+       super(formatError(label, e.getMessage()), e);
+     }
 diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
-index b619372..0263afa 100644
+index b619372..1ce85cc 100644
 --- a/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
 +++ b/src/main/java/com/google/devtools/build/lib/skyframe/toolchains/ToolchainResolutionFunction.java
 @@ -29,6 +29,8 @@ import com.google.devtools.build.lib.analysis.config.ToolchainTypeRequirement;
@@ -316,7 +342,7 @@ index b619372..0263afa 100644
  import com.google.devtools.build.skyframe.SkyFunction;
  import com.google.devtools.build.skyframe.SkyFunctionException;
  import com.google.devtools.build.skyframe.SkyKey;
-@@ -304,8 +307,26 @@ public class ToolchainResolutionFunction implements SkyFunction {
+@@ -304,8 +307,36 @@ public class ToolchainResolutionFunction implements SkyFunction {
        throw new ValueMissingException();
      }
  
@@ -324,16 +350,26 @@ index b619372..0263afa 100644
 +    if (executionPlatform != null) {
 +      String rootRepo = executionPlatform.execProperties().get("sandbox.hermetic_root_repo");
 +      if (rootRepo != null && !rootRepo.isEmpty()) {
++        var props = executionPlatform.execProperties();
++        String image = props.getOrDefault("container-image", "");
++        int separator = image.indexOf("@sha256:");
++        if (props.getOrDefault("sandbox.hermetic_root_digest", "").isBlank()
++            && (separator < 0 || image.substring(separator + "@sha256:".length()).isBlank())) {
++          throw new InvalidPlatformException(
++              executionPlatform.label(), "Hermetic root " + rootRepo + " requires a digest");
++        }
 +        PathFragment repoFrag = PathFragment.create(rootRepo);
-+        if (!repoFrag.isAbsolute()
-+            && !repoFrag.containsUplevelReferences()
-+            && repoFrag.segmentCount() == 1
-+            && !rootRepo.equals(".")) {
-+          if (environment.getValue(
-+                  RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(rootRepo)))
-+              == null) {
-+            throw new ValueMissingException();
-+          }
++        if (repoFrag.isAbsolute()
++            || repoFrag.containsUplevelReferences()
++            || repoFrag.segmentCount() != 1
++            || !repoFrag.getPathString().equals(rootRepo)) {
++          throw new InvalidPlatformException(
++              executionPlatform.label(), "Invalid hermetic root repository " + rootRepo);
++        }
++        if (environment.getValue(
++                RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(rootRepo)))
++            == null) {
++          throw new ValueMissingException();
 +        }
 +      }
 +    }

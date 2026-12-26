@@ -13,11 +13,17 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   hermetic sandboxes (`HardlinkedSandboxedSpawn`), `bazel run` (`RunfilesTreeUpdater`), and remote
   execution (`MerkleTreeComputer`).
   Tools get the merged tree too. Two layers must not have the same path, even with equal contents. Links belong
-  in layers as declared symlinks: inside a tree artifact, Bazel follows them and rejects dangling ones.
+  in layers as declared symlinks when they can dangle or cross package boundaries. For links inside a
+  tree, see patch 0009.
 - `patches/0002-platform-hermetic-root.patch` — Lets an execution `platform()` drive local hermetic
   sandbox mounts and verify the on-disk root digest via `exec_properties`
   (`sandbox.hermetic_root_repo`, `sandbox.hermetic_root_digest` or `container-image`'s
   `@sha256:<digest>`, optional `sandbox.hermetic_root_digest_file` and `sandbox.hermetic_mounts`).
+  A root with no digest is rejected during platform selection, before a cache lookup can bypass
+  the sandbox. The default mounts are `/usr` and optional `/etc`. The usual merged-/usr aliases
+  are relative symlinks, so paths such as `/bin/sh` follow an overlay on `/usr`. Explicit mount
+  lists define the complete layout themselves. The digest file asserts the repository's identity.
+  Its author is responsible for making that identity cover everything mounted.
   `ToolchainResolutionFunction` auto-fetches `sandbox.hermetic_root_repo` through Skyframe for the
   selected execution platform so no bootstrap fetch is needed; `PlatformUtils` strips `sandbox.*` keys from the REAPI `Platform` proto while
   `PlatformInfo` keeps them in local action keys, binding the mounted filesystem to every action
@@ -51,7 +57,17 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   each flush commits the journal, which stalls all other renames and links of the build. A machine crash
   can now cut short the entries of the last seconds, so an entry whose size differs from its digest, or
   an empty action result, counts as missing and is replaced. Action results larger than a page are still
-  flushed.
+  flushed. Size checks alone cannot detect corruption that leaves an entry the same length.
+- `patches/0009-runfiles-metadata.patch` preserves installed trees in the hermetic Linux sandbox.
+  An action with `requires-union-metadata` and `no-remote-exec` declares a directory and an adjacent
+  file named `<directory>.union-metadata-v1`. The sandbox writes the latter before Bazel normalizes
+  outputs. Put the file at `.union-metadata/<layer>/tree/<destination>` inside the union alongside
+  the directory at `<destination>`. Both are ordinary cached inputs. Staging restores internal
+  links, empty directories and executable bits. Files under the corresponding `data` and
+  `executable` prefixes mark individual paths, taking precedence over tree modes. A mode change
+  uses a private copy. Staging rejects a union that would replace different platform contents.
+  Only local hermetic spawns interpret this metadata. Use these layers for actions and tests,
+  since the client of `bazel run` and remote workers only receive the ordinary runfiles mapping.
 
 ## Building locally
 

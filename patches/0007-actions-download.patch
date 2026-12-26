@@ -11,10 +11,10 @@ index 3ab616a..6c3c86a 100644
          "//src/main/java/com/google/devtools/build/lib/analysis/actions:lazy_write_nested_set_of_tuple_action",
          "//src/main/java/com/google/devtools/build/lib/analysis/actions:parameter_file_write_action",
 diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD b/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
-index 4024e49..3f0bfb8 100644
+index 4024e49..1701ed0 100644
 --- a/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
 +++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/BUILD
-@@ -116,6 +116,27 @@ java_library(
+@@ -116,6 +116,28 @@ java_library(
      ],
  )
  
@@ -28,6 +28,7 @@ index 4024e49..3f0bfb8 100644
 +        "//src/main/java/com/google/devtools/build/lib/actions",
 +        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
 +        "//src/main/java/com/google/devtools/build/lib/actions:exec_exception",
++        "//src/main/java/com/google/devtools/build/lib/analysis/platform",
 +        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
 +        "//src/main/java/com/google/devtools/build/lib/concurrent:thread_safety",
 +        "//src/main/java/com/google/devtools/build/lib/util",
@@ -44,10 +45,10 @@ index 4024e49..3f0bfb8 100644
      srcs = ["FileWriteAction.java"],
 diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java
 new file mode 100644
-index 0000000..59e269d
+index 0000000..02bfc65
 --- /dev/null
 +++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/DownloadAction.java
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,273 @@
 +// Copyright 2026 The Bazel Authors. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,6 +82,7 @@ index 0000000..59e269d
 +import com.google.devtools.build.lib.actions.EnvironmentalExecException;
 +import com.google.devtools.build.lib.actions.ExecException;
 +import com.google.devtools.build.lib.actions.InputMetadataProvider;
++import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 +import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 +import com.google.devtools.build.lib.collect.nestedset.Order;
 +import com.google.devtools.build.lib.concurrent.ThreadSafety.Immutable;
@@ -305,6 +307,14 @@ index 0000000..59e269d
 +    return progressMessage != null
 +        ? progressMessage
 +        : "Downloading " + getPrimaryOutput().prettyPrint();
++  }
++
++  // ActionKeyComputer fingerprints the platform separately from the execution properties.
++  // Downloads run in the server and never enter the selected execution platform.
++  @Override
++  @Nullable
++  public PlatformInfo getExecutionPlatform() {
++    return null;
 +  }
 +
 +  @Override
@@ -794,10 +804,10 @@ index a599a2c..a889807 100644
      srcs = ["FileWriteActionTestCase.java"],
 diff --git a/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java b/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java
 new file mode 100644
-index 0000000..c8ff1a8
+index 0000000..e1ca2cf
 --- /dev/null
 +++ b/src/test/java/com/google/devtools/build/lib/analysis/actions/DownloadActionTest.java
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,293 @@
 +// Copyright 2026 The Bazel Authors. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -940,6 +950,9 @@ index 0000000..c8ff1a8
 +    assertThat(a1.getIntegrity()).isEqualTo(SHA256_SRI);
 +    assertThat(a2.getIntegrity()).isEqualTo(SHA256_SRI);
 +    assertThat(a2.getMnemonic()).isEqualTo(DownloadAction.MNEMONIC);
++
++    assertThat(a1.getExecutionPlatform()).isNull();
++    assertThat(a1.getExecProperties()).isEmpty();
 +
 +    // Same checksum via hex sha256 vs SRI integrity and different URLs produce the exact same key.
 +    ActionKeyContext keyContext = new ActionKeyContext();

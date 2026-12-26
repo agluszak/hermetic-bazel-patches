@@ -65,6 +65,23 @@ disk=("${plat_sandbox[@]}" --disk_cache="$work/disk")
 grep -F '1 disk cache hit' "$work/disk_hit"
 "${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root_b //:read_marker
 test "$(cat bazel-bin/read_marker.out)" = "root-B" || { echo "Got the result of another root" >&2; exit 1; }
+if "${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root_unkeyed \
+    //:read_marker > "$work/unkeyed" 2>&1; then
+    echo "Expected a root without a digest to fail before cache lookup" >&2
+    exit 1
+fi
+grep -F 'requires a digest' "$work/unkeyed" || { cat "$work/unkeyed"; exit 1; }
+installed=("${disk[@]}" --experimental_runfiles_union --extra_execution_platforms=//:exec_root --platforms=//:exec_root --host_platform=//:exec_root --test_output=errors)
+"${bazel[@]}" test "${installed[@]}" //:installation
+"${bazel[@]}" clean
+"${bazel[@]}" test "${installed[@]}" --nocache_test_results //:installation 2>&1 | tee "$work/staging_hit"
+grep -F 'disk cache hit' "$work/staging_hit"
+if "${bazel[@]}" test "${installed[@]}" //:shadow_platform > "$work/overlap" 2>&1; then
+    echo "Expected a platform collision to fail" >&2
+    exit 1
+fi
+grep -F 'would shadow platform file' "$work/overlap" || { cat "$work/overlap"; exit 1; }
+
 # Update the same platform label to root-B using container-image @sha256: digest extraction.
 sed -i '/name = "exec_root"/,/^)/ {
     s|@fake_root_a//:BUILD.bazel|@fake_root_b//:BUILD.bazel|
@@ -128,8 +145,8 @@ if "${bazel[@]}" build "${dl_flags[@]}" \
 fi
 grep -iE 'checksum|does not match' "$work/bad_dl" || { cat "$work/bad_dl"; exit 1; }
 
-# Stop the HTTP server and verify both action-cache invariance (no repo cache entry needed) and
-# offline repository_cache recovery after bazel clean.
+# Change both the execution platform and mirror, then check the action cache without the payload. Check
+# offline repository_cache recovery after bazel clean as well.
 kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
 http_pid=""
@@ -142,7 +159,7 @@ cp -a "$work/dl_cache" "$work/no_payload_cache"
 rm -rf "$work/no_payload_cache/content_addressable/sha256/$payload_sha256" \
        "$work/no_payload_cache/content_addressable/sha512/$payload_sha512"
 
-"${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root \
+"${bazel[@]}" build "${plat_sandbox[@]}" --extra_execution_platforms=//:exec_root_b \
     --repository_cache="$work/no_payload_cache" --repository_disable_download \
     --define="dl_url=http://127.0.0.1:1/dead" \
     //:download_sri 2>&1 | tee "$work/dl_action_cache_hit"

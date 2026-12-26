@@ -2,6 +2,7 @@
 
 def _fake_root_impl(ctx):
     ctx.symlink("/usr", "usr")
+    ctx.symlink(ctx.path("/usr/bin/awk").realpath, "etc/alternatives/awk")
     ctx.file("etc/root_marker", ctx.attr.marker + "\n")
     ctx.file("root.digest", ctx.attr.digest + "\n")
     ctx.symlink("../missing", "etc/dangling", resolve = False)

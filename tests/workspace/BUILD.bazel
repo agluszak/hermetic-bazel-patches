@@ -1,4 +1,4 @@
-load(":fixture.bzl", "downloaded_file", "empty_union_binary", "hardening_test", "marker_reader", "repo_name", "symlinked_tree", "union_action", "union_binary", "union_test")
+load(":fixture.bzl", "downloaded_file", "empty_union_binary", "hardening_test", "installation_test", "marker_reader", "repo_name", "symlinked_tree", "union_action", "union_binary", "union_test")
 
 union_test(name = "merged")
 
@@ -101,3 +101,12 @@ downloaded_file(
     is_executable = True,
     sha256 = "bcb0fb9711afb9ff74436071cc438a16827f756857f5b8bd5aa383eaab517b0b",
 )
+
+platform(
+    name = "exec_root_unkeyed",
+    exec_properties = {"sandbox.hermetic_root_repo": repo_name("@fake_root_a//:BUILD.bazel")},
+)
+
+installation_test(name = "installation")
+
+installation_test(name = "shadow_platform", shadow = True)

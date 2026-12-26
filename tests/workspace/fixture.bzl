@@ -246,3 +246,47 @@ downloaded_file = rule(
         "consume": attr.bool(),
     },
 )
+
+def _installation_test(ctx):
+    tree = ctx.actions.declare_directory(ctx.label.name + ".tree")
+    index = ctx.actions.declare_file(tree.basename + ".union-metadata-v1")
+    ctx.actions.run_shell(
+        outputs = [tree, index],
+        execution_requirements = {"requires-union-metadata": "1", "no-remote-exec": "1"},
+        arguments = [tree.path],
+        command = """set -eu
+mkdir -p "$1"
+echo ok > "$1/root_marker"
+mkdir -p "$1/dir/empty"
+echo plain > "$1/dir/data"
+echo hello > "$1/tool"
+echo script > "$1/script"
+ln -s dir "$1/dirlink"
+chmod 755 "$1/tool"
+ln -s tool "$1/alias"
+""",
+    )
+    directory = "etc" if ctx.attr.shadow else "etc/share/fixture"
+    script = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(script, """#!/bin/bash
+set -eu
+u="$TEST_SRCDIR/_union"
+test ! -e "$u/.union-metadata"
+test -L /bin && test -L /lib && test -L /sbin
+cd "$u/etc/share/fixture"
+test -x tool
+test ! -x root_marker
+test -x script
+test -d dir/empty
+test "$(readlink dirlink)" = dir
+test "$(cat dirlink/data)" = plain
+test "$(readlink alias)" = tool
+test "$(cat alias)" = hello
+""", is_executable = True)
+    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(root_symlinks = {
+        "_union_layers/files/" + directory: tree,
+        "_union_layers/overrides/.union-metadata/test/executable/" + directory + "/script": index,
+        "_union_layers/metadata/.union-metadata/test/tree/" + directory: index,
+    }))]
+
+installation_test = rule(implementation = _installation_test, test = True, attrs = {"shadow": attr.bool()})
