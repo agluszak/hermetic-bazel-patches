@@ -63,6 +63,19 @@ disk=("${plat_sandbox[@]}" --disk_cache="$work/disk")
 "${bazel[@]}" clean
 "${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:read_marker 2>&1 | tee "$work/disk_hit"
 grep -F '1 disk cache hit' "$work/disk_hit"
+
+# Same-size corruption must trigger a rebuild, then allow an ordinary disk hit on the repair.
+blob=$(find "$work/disk" -type f -path '*/cas/*' -size 7c -exec grep -lFx 'root-A' {} +)
+test -f "$blob"
+printf 'broken\n' > "$blob"
+"${bazel[@]}" clean
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:read_marker
+test "$(cat bazel-bin/read_marker.out)" = "root-A"
+test "$(cat "$blob")" = "root-A"
+"${bazel[@]}" clean
+"${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root //:read_marker 2>&1 | tee "$work/repaired_hit"
+grep -F '1 disk cache hit' "$work/repaired_hit"
+
 "${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root_b //:read_marker
 test "$(cat bazel-bin/read_marker.out)" = "root-B" || { echo "Got the result of another root" >&2; exit 1; }
 if "${bazel[@]}" build "${disk[@]}" --extra_execution_platforms=//:exec_root_unkeyed \

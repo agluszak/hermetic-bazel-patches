@@ -53,11 +53,16 @@ Custom Linux build of [Bazel](https://github.com/bazelbuild/bazel): upstream Baz
   key depends only on `(integrity, is_executable, canonical_id)` — never on any tool executable,
   execution platform, or mirror URL — so cached downloads survive tool/crate rebuilds, `bazel clean`,
   offline builds (`--repository_disable_download`), and remote execution.
-- `patches/0008-disk-cache-without-fsync.patch` — Stops flushing every entry of the disk cache. On ext4,
-  each flush commits the journal, which stalls all other renames and links of the build. A machine crash
-  can now cut short the entries of the last seconds, so an entry whose size differs from its digest, or
-  an empty action result, counts as missing and is replaced. Action results larger than a page are still
-  flushed. Size checks alone cannot detect corruption that leaves an entry the same length.
+- `patches/0008-disk-cache-without-fsync.patch` avoids a journal flush for each disk cache write.
+  A crash may lose recent entries. New action results carry a CRC32C over the action hash and the
+  serialized result in an unknown protobuf field. Other Bazel clients can still read them. Existing
+  plain results remain usable but lack this checksum. Bazel checks referenced file sizes at lookup
+  and verifies content digests when it reads blobs, including directory trees. It buffers files up
+  to 64 KiB and hashes larger files while copying them into staging. This costs CPU and forgoes
+  reflinks on download. Large streams without a staging path get a separate verification pass so a
+  remote retry can use the same stream. A digest mismatch evicts the blob and triggers the normal
+  cache miss and repair path. These checks cover accidental corruption. Only share a writable cache
+  with trusted clients.
 - `patches/0009-runfiles-metadata.patch` preserves installed trees in the hermetic Linux sandbox.
   An action with `requires-union-metadata` and `no-remote-exec` declares a directory and an adjacent
   file named `<directory>.union-metadata-v1`. The sandbox writes the latter before Bazel normalizes
@@ -99,7 +104,8 @@ For faster local iteration, pass `--compilation_mode=fastbuild` (CI builds with 
   flags or manual `bazel fetch`), digest mismatch rejection, explicit-environment action cache
   invalidation when the platform digest changes, and `container-image` `@sha256:` digest extraction
 - Relative dangling links, permissions and digests in repository rules
-- Disk cache hits with the same root, and none after only `sandbox.hermetic_root_digest` changes
+- Disk cache hits with the same root, recovery from same-size corruption, and misses when only
+  `sandbox.hermetic_root_digest` changes
 - Lazily prefetching a disk-cached `TreeArtifact` containing internal file and directory symlinks
   into a hermetic Linux sandbox without overwriting symlinks or triggering false concurrent
   modification failures
